@@ -16,8 +16,12 @@ head_sampling_rate = 1
 pattern = "higashimatsushima-reiki-mcp.toys-master.dev"
 custom_domain = true
 
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "aae39f322f6f45f5a0b0c609272136e3"
+
 [secrets]
-required = ["AUTH_TOKEN"]
+required = ["AUTH_TOKEN", "OAUTH_PASSWORD"]
 
 [vars]
 PAGES_BASE = "https://toyfer.github.io/higashimatsushima-reiki-mcp"
