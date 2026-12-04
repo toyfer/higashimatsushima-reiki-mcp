@@ -1798,7 +1798,7 @@ const TOOLS = [
   },
 ];
 
-async function handleMcp(request, env) {
+async function handleMcpImpl(request, env, enforceAuth) {
   if (request.method === "GET") {
     return jsonResponse({
       name: "higashimatsushima-reiki-mcp",
@@ -1811,7 +1811,7 @@ async function handleMcp(request, env) {
   if (request.method !== "POST") {
     return jsonResponse({ error: "Method not allowed. Use POST for JSON-RPC." }, 405);
   }
-  if (env && env.AUTH_TOKEN) {
+  if (enforceAuth && env && env.AUTH_TOKEN) {
     const authorization = request.headers.get("authorization") || "";
     if (!(await bearerOk(authorization, env.AUTH_TOKEN))) {
       return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: missing or invalid Bearer token" } }, 401);
@@ -1900,7 +1900,20 @@ async function handleMcp(request, env) {
   return jsonResponse(Array.isArray(payload) ? responses : responses[0]);
 }
 
-export default {
+// Legacy entry point: the pre-OAuth MCP handler, static Bearer gate included.
+function handleMcp(request, env) {
+  return handleMcpImpl(request, env, true);
+}
+
+// OAuth entry point: the provider has already validated the access token (or
+// the wrapper below validated the static Bearer), so no AUTH_TOKEN gate here.
+function handleMcpCore(request, env) {
+  return handleMcpImpl(request, env, false);
+}
+
+// Pre-OAuth request handler: the public endpoints (/, /live, /health) plus the
+// Bearer-gated /mcp. Kept intact as the fallthrough for every non-OAuth path.
+const legacyWorker = {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
       return new Response(null, {
@@ -1947,3 +1960,196 @@ export default {
     }
   },
 };
+
+function handleLegacyFetch(request, env) {
+  return legacyWorker.fetch(request, env);
+}
+
+// ---- OAuth 2.1 layer (ChatGPT and other OAuth MCP clients) ----
+// The static Bearer (AUTH_TOKEN) stays as the Muse fast path in handleFetch
+// below. Everything else on the OAuth surface is delegated to
+// @cloudflare/workers-oauth-provider: discovery metadata, DCR (/register),
+// token issuance (/token) and the /mcp access-token check. The only app-owned
+// OAuth surface is the password-gated consent page at /authorize. Public
+// endpoints (/, /live, /health, GET /mcp) keep their pre-OAuth behaviour and
+// never reach this layer.
+const OAUTH_SUBJECT = "toyfer";
+const OAUTH_SCOPES_SUPPORTED = ["mcp", "offline_access"];
+const SERVER_LABEL = "higashimatsushima-reiki-mcp";
+
+async function secretOk(given, expected) {
+  const hashes = await Promise.all([sha256Bytes(given), sha256Bytes(expected)]);
+  return bytesEqual(hashes[0], hashes[1]);
+}
+
+function escapeHtml(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return "&#" + c.charCodeAt(0) + ";";
+  });
+}
+
+function htmlRes(html, status, extraHeaders) {
+  const h = new Headers(extraHeaders || {});
+  h.set("Content-Type", "text/html; charset=utf-8");
+  h.set("Cache-Control", "no-store");
+  return new Response(html, { status: status || 200, headers: h });
+}
+
+function textRes(text, status) {
+  return new Response(text, { status: status || 200, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+}
+
+function authorizeFormHtml(handle, errorMsg, details) {
+  let info = "";
+  if (details) {
+    const origin = details.clientDomain
+      ? "<p>Published by <strong>" + escapeHtml(details.clientDomain) + "</strong>.</p>"
+      : "<p>This app registered itself; its name is not verified.</p>";
+    const loop = details.redirectIsLoopback ? "<p><strong>Warning:</strong> access will be sent to an app on your own computer. Continue only if you just started signing in from it.</p>" : "";
+    const scopes = details.scope && details.scope.length ? escapeHtml(details.scope.join(", ")) : "(none)";
+    info = "<h1>Allow " + escapeHtml(details.clientName) + " to access " + SERVER_LABEL + "?</h1>" + origin +
+      "<p>Access will be sent to <strong>" + escapeHtml(details.redirectHost) + "</strong>.</p>" + loop +
+      "<p>Scopes: " + scopes + "</p>";
+  } else {
+    info = "<h1>Authorize access to " + SERVER_LABEL + "</h1>";
+  }
+  const err = errorMsg ? "<p><strong>" + escapeHtml(errorMsg) + "</strong></p>" : "";
+  return "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Authorize — " + SERVER_LABEL + "</title>\n" +
+    info + err +
+    "<form method=\"post\" action=\"/authorize\">\n" +
+    "<input type=\"hidden\" name=\"handle\" value=\"" + escapeHtml(handle) + "\">\n" +
+    "<p><label>Password <input type=\"password\" name=\"password\" required autocomplete=\"current-password\"></label></p>\n" +
+    "<p><button type=\"submit\" name=\"decision\" value=\"approve\">Allow</button> <button type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Deny</button></p>\n" +
+    "</form>";
+}
+
+async function handleAuthorize(request, env) {
+  const oauth = env.OAUTH_PROVIDER;
+  if (!env.OAUTH_PASSWORD) return textRes("OAuth is not configured on this server (OAUTH_PASSWORD is unset).", 503);
+  try {
+    if (request.method === "GET") {
+      const authRequest = await oauth.parseAuthRequest(request);
+      const details = await oauth.describeConsent(authRequest);
+      const consent = await oauth.beginConsent(authRequest);
+      return htmlRes(authorizeFormHtml(consent.handle, "", details), 200, consent.headers);
+    }
+    if (request.method === "POST") {
+      const form = await request.formData();
+      const handle = String(form.get("handle") || "");
+      if (form.get("decision") !== "approve") {
+        const denied = await oauth.denyConsent(request, handle);
+        return new Response(null, { status: 302, headers: denied.headers });
+      }
+      if (!(await secretOk(String(form.get("password") || ""), env.OAUTH_PASSWORD))) {
+        // A failed password does not consume the consent handle; re-render so the owner can retry.
+        return htmlRes(authorizeFormHtml(handle, "Invalid password. Try again.", null), 401);
+      }
+      const approved = await oauth.approveConsent(request, handle);
+      const granted = approved.request.scope.filter(function (s) { return OAUTH_SCOPES_SUPPORTED.indexOf(s) !== -1; });
+      const result = await oauth.completeAuthorization({
+        request: approved.request,
+        userId: OAUTH_SUBJECT,
+        metadata: {},
+        scope: granted.length ? granted : ["mcp"],
+        props: { userId: OAUTH_SUBJECT }
+      });
+      approved.headers.set("Location", result.redirectTo);
+      return new Response(null, { status: 302, headers: approved.headers });
+    }
+    return new Response(null, { status: 405, headers: { Allow: "GET, POST" } });
+  } catch (e) {
+    if (oauthLib && e instanceof oauthLib.AuthorizationError && e.redirectTo) return Response.redirect(e.redirectTo, 302);
+    if (oauthLib && e instanceof oauthLib.AuthorizationError) return textRes("Authorization error: " + e.description, 400);
+    throw e;
+  }
+}
+
+// Non-API fallthrough for the OAuth provider: /authorize is the only path the
+// wrapper cannot resolve itself; anything else the provider forwards here
+// keeps its pre-OAuth behaviour via the legacy handler.
+const oauthDefaultHandler = {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname === "/authorize") return handleAuthorize(request, env);
+    return handleLegacyFetch(request, env);
+  }
+};
+
+// apiHandler: invoked by the provider only after the OAuth access token has
+// been validated; the caller's identity is in ctx.props. No AUTH_TOKEN check here.
+const mcpApiHandler = {
+  async fetch(request, env) {
+    return handleMcpCore(request, env);
+  }
+};
+
+// The library is imported lazily: it pulls in the cloudflare:workers module,
+// which plain Node (the test suite) cannot load. The static-bearer path and
+// the legacy fallthrough never trigger this import; workerd resolves it natively.
+let oauthLib = null;
+let oauthLibPromise = null;
+function loadOAuthLib() {
+  if (!oauthLibPromise) oauthLibPromise = import("@cloudflare/workers-oauth-provider").then(function (m) { oauthLib = m; return m; });
+  return oauthLibPromise;
+}
+
+// One provider per origin (production custom domain, or localhost under wrangler dev).
+const providerByOrigin = new Map();
+function oauthProviderFor(lib, origin) {
+  let p = providerByOrigin.get(origin);
+  if (!p) {
+    p = new lib.OAuthProvider({
+      apiRoute: "/mcp",
+      apiHandler: mcpApiHandler,
+      defaultHandler: oauthDefaultHandler,
+      authorizeEndpoint: "/authorize",
+      tokenEndpoint: "/token",
+      clientRegistrationEndpoint: "/register",
+      scopesSupported: OAUTH_SCOPES_SUPPORTED,
+      requiredScopes: ["mcp"],
+      resourceMetadata: {
+        resource: origin + "/mcp",
+        authorization_servers: [origin]
+      }
+    });
+    providerByOrigin.set(origin, p);
+  }
+  return p;
+}
+
+async function oauthFetch(request, env, ctx) {
+  // Without the KV binding the provider cannot store clients or tokens; fall
+  // back to the legacy handler instead of failing open or erroring. This is
+  // also what keeps the plain-Node test suite (no KV, no workerd modules) on
+  // the exact pre-OAuth behaviour.
+  if (!env || !env.OAUTH_KV) return handleLegacyFetch(request, env);
+  let lib;
+  try {
+    lib = await loadOAuthLib();
+  } catch {
+    return handleLegacyFetch(request, env);
+  }
+  return oauthProviderFor(lib, new URL(request.url).origin).fetch(request, env, ctx);
+}
+
+export async function handleFetch(request, env, ctx) {
+  const url = new URL(request.url);
+  const isOAuthPath =
+    url.pathname === "/authorize" ||
+    url.pathname === "/token" ||
+    url.pathname === "/register" ||
+    url.pathname.startsWith("/.well-known/");
+  if (isOAuthPath) return oauthFetch(request, env, ctx);
+  if (request.method === "POST" && url.pathname === "/mcp" && env && env.AUTH_TOKEN) {
+    // Muse backward compatibility: the static AUTH_TOKEN bearer is served directly.
+    if (await bearerOk(request.headers.get("authorization") || "", env.AUTH_TOKEN)) {
+      return handleMcpCore(request, env);
+    }
+    // Any other credential on POST /mcp is judged by the OAuth provider
+    // (valid access token -> apiHandler; anything else -> 401 challenge).
+    return oauthFetch(request, env, ctx);
+  }
+  return handleLegacyFetch(request, env);
+}
+
+export default { fetch: handleFetch };

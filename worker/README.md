@@ -9,6 +9,26 @@ This Worker wraps the GitHub Pages static API and exposes it as a stateless MCP 
 | `GET /live` | Liveness only. Always HTTP 200 with `ok: true`; does not fetch Pages |
 | `GET /mcp` | Human-readable endpoint description |
 | `POST /mcp` | Stateless JSON-RPC for MCP clients |
+| `GET /authorize` | OAuth consent page (password-gated, see Authentication) |
+| `POST /token` | OAuth token endpoint (authorization_code / refresh_token, PKCE S256) |
+| `POST /register` | OAuth dynamic client registration |
+| `GET /.well-known/oauth-authorization-server` | OAuth authorization server metadata |
+| `GET /.well-known/oauth-protected-resource/mcp` | OAuth protected resource metadata |
+
+## Authentication
+
+`POST /mcp` accepts two credentials:
+
+- **Static Bearer token** (`AUTH_TOKEN` secret): the original scheme, still used by Muse. A request whose `Authorization: Bearer <token>` matches is served directly.
+- **OAuth 2.1 access token**: for clients that cannot carry a static token, such as ChatGPT. Any other `POST /mcp` request is handed to `@cloudflare/workers-oauth-provider`, which validates the access token (stored in the `OAUTH_KV` namespace) and returns a `401` with a `WWW-Authenticate` challenge when there is none. The authorization flow is: discovery via the well-known metadata above, dynamic client registration at `/register`, a password-gated consent page at `/authorize`, and code exchange at `/token` (PKCE S256; scopes `mcp` and `offline_access`).
+
+The consent page asks for the `OAUTH_PASSWORD` secret (same value as the other toys-master MCP servers). If `OAUTH_PASSWORD` is unset, `/authorize` refuses with HTTP 503 and no tokens can be issued; the static Bearer path is unaffected. The public endpoints (`GET /`, `/live`, `/health`, `GET /mcp`) stay unauthenticated, as before.
+
+### Registering in ChatGPT
+
+1. In ChatGPT (web), open **Plugins** → **Add** → **Add custom MCP server**.
+2. Set the server URL to `https://higashimatsushima-reiki-mcp.toys-master.dev/mcp` and authentication to **OAuth**, then create it.
+3. When prompted to log in, ChatGPT redirects to this Worker's `/authorize` page; enter the `OAUTH_PASSWORD` value and approve. ChatGPT then receives tokens and can call the tools (all read-only).
 
 ## Tools
 
