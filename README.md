@@ -51,12 +51,14 @@
    - 制度内容・金額・条件から探す場合は `search_laws_by_content` を使います。検索結果の `snippet` は前後抜粋（既定 280 文字）のため、**回答や引用の根拠として確定する前に必ず `get_article` / `get_unit` / 小規模例規の `get_law` で一次本文を確認してください**。
 2. **原則 `get_toc` を挟んでから必要な条・単位だけを取得する**
    - 大規模条例にいきなり `get_law` を呼ぶと応答が極端に大きくなります（例：`r122RG00000066` 東松島市市税条例は約 834 KB / 36.4 万文字）。
-   - まず `get_toc` で `source_url`、`article_count`、`has_body_text`、`appendix_table_count`、`appendix_style_count`、`supplement_count` を確認し、条文がある場合は `get_article`（必要に応じて `paragraph` / `item` 指定）や `get_unit` を使います。
+   - まず `get_toc` で `source_url`、`article_count`、`has_body_text`、`appendix_table_count`、`appendix_style_count`、`supplement_count` を確認し、条文がある場合は `get_article`（必要に応じて `paragraph` / `item` 指定）や `get_unit` を使います。`get_toc` の附則ラベルには改正年月日・例規番号が付き、`history` に沿革（年月日＋番号）も返るため、改正経緯は附則を個別に開かずに辿れます。
+   - `get_article` の応答は `paragraph` / `item` 指定時も `articles[]` 形式で統一され、選択内容は `selected` に入ります。構造化された `paragraphs` がある条では、重複する結合済み `text` フィールドは既定で省略されます（必要な場合のみ `include_plain_text: true`）。
    - 要綱・ガイドラインなど `article_count === 0` かつ `has_body_text === true` の例規や、数条のみの短い例規を読む場合に限り `get_law` が適しています。
 3. **本文検索の仕様と制約を踏まえて判定する**
    - **2 文字以上必須**: インデックスが 2-gram のみのため、1 文字（例: `税`）は検索対象外です。
    - **厳密一致と数値境界**: 既定の `exact: true` では `600点`＋`500万円` による `600万円` 誤一致や、`3,600万円` の中での `600万円` 誤一致を除外します。表記ゆれも含めて広げたい場合のみ `exact: false` を使います。
-   - **網羅性と欠落の確認**: 応答の `completeness`（今回の fetch / 走査予算に対する `complete` / `partial`）、`index_cap_reached`、`capped_terms`、`completeness_note`、`truncation_reasons`、`index_caps`（1 語最大 50 posting・1 例規最大 3 posting・1 回最大 46 fetch / 300 候補）および別表の `content_status`（`external_resource_only`）を確認し、上限到達や外部ファイル未収録を「該当なし」と誤認しないようにします。
+   - **網羅性と欠落の確認**: 応答の `completeness`（今回の fetch / 走査予算に対する `complete` / `partial`）、`index_cap_reached`、`capped_terms`、`completeness_note`、`truncation_reasons`、`index_caps`（1 語最大 50 posting・1 例規最大 3 posting・1 回最大 46 fetch / 300 候補）および別表の `content_status`（`external_resource_only`）を確認し、上限到達や外部ファイル未収録を「該当なし」と誤認しないようにします。`index_cap_reached: true` のときは `suggested_next`（`law_id` で絞る、`limit` を上げる、`group_by=law` にする）が返ります。
+   - **見出し一致の優先とスコアの相対性**: 同じ `match_type` 内では、条の見出しに検索語を含む結果（`heading_match: true`）が本文だけの言及より上位に並びます。`score` は呼び出しごとに正規化される相対値で、異なる検索の間で比較できません。
 
 ## アーキテクチャと静的 API
 

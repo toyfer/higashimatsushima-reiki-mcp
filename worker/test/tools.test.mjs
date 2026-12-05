@@ -137,21 +137,71 @@ test("get_article handles whole articles, paragraphs, items, version metadata, a
     assert.ok(light.articles[0].paragraphs.length > 0);
     assert.ok(!("text" in light.articles[0]) || light.articles[0].paragraphs.length === 0);
 
+    // Selection keeps the articles[] shape, narrowed and marked with selected.
     const para = toolText(await callTool("get_article", { law_id: "r122RG00000002", article_label: "第1条", paragraph: 2 }));
     assert.equal(para.found, true);
-    assert.equal(para.paragraph.number, 2);
-    assert.equal(para.paragraph.text, "第二項の本文。");
-    assert.deepEqual(para.paragraph.items, []);
+    assert.deepEqual(para.selected, { paragraph: 2 });
+    assert.ok(!("paragraph" in para));
+    assert.equal(para.articles.length, 1);
+    assert.equal(para.articles[0].paragraphs.length, 1);
+    assert.equal(para.articles[0].paragraphs[0].number, 2);
+    assert.equal(para.articles[0].paragraphs[0].text, "第二項の本文。");
+    assert.deepEqual(para.articles[0].paragraphs[0].items, []);
 
     const item = toolText(await callTool("get_article", { law_id: "r122RG00000002", article_label: "第1条", paragraph: 1, item: 2 }));
-    assert.deepEqual(item.paragraph.items, [{ label: "(2)", text: "土曜日" }]);
+    assert.deepEqual(item.selected, { paragraph: 1, item: 2 });
+    assert.equal(item.articles.length, 1);
+    assert.deepEqual(item.articles[0].paragraphs[0].items, [{ label: "(2)", text: "土曜日" }]);
 
     const badItem = await callTool("get_article", { law_id: "r122RG00000002", article_label: "第1条", item: 2 });
     assert.equal(badItem.error.code, -32602);
 
     const missingPara = toolText(await callTool("get_article", { law_id: "r122RG00000002", article_label: "第1条", paragraph: 9 }));
     assert.equal(missingPara.found, false);
+    assert.deepEqual(missingPara.articles, []);
+    assert.deepEqual(missingPara.selected, { paragraph: 9 });
     assert.deepEqual(missingPara.available_paragraphs, [1, 2]);
+  } finally {
+    restore();
+  }
+});
+
+test("get_article omits the duplicate joined text by default and returns it on request", async () => {
+  const law = {
+    ...SAMPLE_LAW,
+    id: "r122RG00000030",
+    articles: [
+      {
+        label: "第1条",
+        heading: "（目的）",
+        paragraphs: [{ number: 1, text: "この条例は目的を定める。", items: [] }],
+        text: "この条例は目的を定める。",
+      },
+      { label: "第2条", heading: "（本文のみ）", text: "段落を持たない本文。" },
+    ],
+  };
+  const { impl } = pagesRouter({ "/api/laws/r122RG00000030.json": law });
+  const restore = mockFetch(impl);
+  try {
+    const byDefault = toolText(await callTool("get_article", { law_id: law.id, article_label: "第1条" }));
+    assert.equal(byDefault.found, true);
+    assert.ok(byDefault.articles[0].paragraphs.length > 0);
+    assert.ok(!("text" in byDefault.articles[0]));
+
+    const explicit = toolText(await callTool("get_article", { law_id: law.id, article_label: "第1条", include_plain_text: true }));
+    assert.equal(explicit.articles[0].text, "この条例は目的を定める。");
+
+    const optedOut = toolText(await callTool("get_article", { law_id: law.id, article_label: "第1条", include_plain_text: false }));
+    assert.ok(!("text" in optedOut.articles[0]));
+
+    // An article without structured paragraphs keeps its only text field.
+    const textOnly = toolText(await callTool("get_article", { law_id: law.id, article_label: "第2条" }));
+    assert.equal(textOnly.articles[0].text, "段落を持たない本文。");
+
+    // A paragraph selection follows the same rule.
+    const selected = toolText(await callTool("get_article", { law_id: law.id, article_label: "第1条", paragraph: 1 }));
+    assert.deepEqual(selected.selected, { paragraph: 1 });
+    assert.ok(!("text" in selected.articles[0]));
   } finally {
     restore();
   }
@@ -191,7 +241,8 @@ test("get_toc lists articles, units, chapters, deleted headings, pagination, and
     assert.equal(payload.supplement_count, 2);
     assert.equal(payload.appendix_table_count, 2);
     assert.deepEqual(payload.articles.map((article) => article.label), ["第1条", "第2条"]);
-    assert.deepEqual(payload.supplements, ["附則1", "附則2"]);
+    assert.deepEqual(payload.supplements, ["附則1（平成17年4月1日条例第2号）", "附則2（平成18年3月20日条例第13号）"]);
+    assert.deepEqual(payload.history, [{ date: "平成17年4月1日", number: "条例第2号" }]);
     assert.deepEqual(payload.chapters.map((chapter) => chapter.text), ["第1章 総則", "第2章 雑則"]);
     assert.equal(payload.articles[0].chapter, "第1章");
     assert.equal(payload.articles[0].chapter_title, "総則");

@@ -595,6 +595,8 @@ test("index posting cap is visible separately from call completeness (#115)", as
     assert.deepEqual(capped.capped_terms, ["随意契約"]);
     assert.match(capped.completeness_note, /max_postings_per_term=2/);
     assert.match(capped.completeness_note, /do not treat absence as corpus-wide proof/);
+    assert.match(capped.suggested_next, /law_id/);
+    assert.match(capped.suggested_next, /group_by=law/);
   } finally {
     restoreCapped();
   }
@@ -607,10 +609,70 @@ test("index posting cap is visible separately from call completeness (#115)", as
     assert.equal(open.index_cap_reached, false);
     assert.deepEqual(open.capped_terms, []);
     assert.match(open.completeness_note, /no queried term reached/);
+    assert.ok(!("suggested_next" in open));
   } finally {
     restoreOpen();
   }
 
+});
+
+test("heading matches outrank higher-frequency body mentions in global search", async () => {
+  const chunks = [
+    // The governing provision: the term lives in the heading, mentioned once.
+    { i: 0, law_id: "r122RG00000921", title: "財務検証規則", label: "第114条", kind: "article", heading: "(随意契約の範囲)", text: "市長は、次に掲げる場合に限り、随意契約によることができる。", weight: 1 },
+    // An incidental mention repeated often, with a much higher posting score.
+    { i: 1, law_id: "r122RG00000922", title: "雑則検証要綱", label: "第3条", kind: "article", heading: "(雑則)", text: "随意契約 随意契約 随意契約の取扱いは随意契約の例による。随意契約については別に定める。", weight: 5 },
+  ];
+  const routes = buildSearchRoutes(chunks);
+  const restore = mockFetch(pagesRouter(routes).impl);
+  try {
+    const payload = toolText(await callTool("search_laws_by_content", { query: "随意契約", limit: 10 }));
+    assert.equal(payload.count, 2);
+    assert.equal(payload.results[0].law_id, "r122RG00000921");
+    assert.equal(payload.results[0].heading_match, true);
+    assert.equal(payload.results[1].law_id, "r122RG00000922");
+    assert.equal(payload.results[1].heading_match, false);
+    assert.ok(payload.results[1].score > payload.results[0].score, "the body hit must keep the higher raw score for this test to prove the tier");
+  } finally {
+    restore();
+  }
+});
+
+test("heading matches outrank higher-frequency body mentions in law_id scoped search", async () => {
+  const law = {
+    id: "r122RG00000923",
+    title: "財務検証規則",
+    data_version: "fx",
+    content_current_date: "令和8年6月26日",
+    source_url: "https://example.invalid/923.html",
+    articles: [
+      {
+        label: "第1条",
+        heading: "（雑則）",
+        paragraphs: [{ number: 1, text: "随意契約 随意契約 随意契約の取扱いは随意契約の例による。随意契約については別に定める。", items: [] }],
+      },
+      {
+        label: "第2条",
+        heading: "（随意契約の範囲）",
+        paragraphs: [{ number: 1, text: "市長は、次に掲げる場合に限り、随意契約によることができる。", items: [] }],
+      },
+    ],
+    appendix_tables: [],
+    supplements: [],
+  };
+  const { impl } = pagesRouter({ "/api/laws/r122RG00000923.json": law });
+  const restore = mockFetch(impl);
+  try {
+    const payload = toolText(await callTool("search_laws_by_content", { query: "随意契約", law_id: law.id, limit: 20 }));
+    assert.equal(payload.count, 2);
+    assert.equal(payload.results[0].label, "第2条");
+    assert.equal(payload.results[0].heading_match, true);
+    assert.equal(payload.results[1].label, "第1条");
+    assert.equal(payload.results[1].heading_match, false);
+    assert.ok(payload.results[1].score > payload.results[0].score, "the body hit must keep the higher raw score for this test to prove the tier");
+  } finally {
+    restore();
+  }
 });
 
 test("law_id search reports that the global posting cap does not apply (#115)", async () => {
