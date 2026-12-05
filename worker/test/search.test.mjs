@@ -675,6 +675,32 @@ test("heading matches outrank higher-frequency body mentions in law_id scoped se
   }
 });
 
+test("heading match wins the per-law evidence slot in group_by=law and scope=law", async () => {
+  const chunks = [
+    // Same law: a high-score body-only chunk and a low-score heading chunk.
+    { i: 0, law_id: "r122RG00000924", title: "財務検証規則", label: "第1条", kind: "article", heading: "(雑則)", text: "随意契約 随意契約 随意契約の取扱いは随意契約の例による。随意契約については別に定める。", weight: 5 },
+    { i: 1, law_id: "r122RG00000924", title: "財務検証規則", label: "第2条", kind: "article", heading: "(随意契約の範囲)", text: "市長は、次に掲げる場合に限り、随意契約によることができる。", weight: 1 },
+  ];
+  const routes = buildSearchRoutes(chunks);
+  const restore = mockFetch(pagesRouter(routes).impl);
+  try {
+    const grouped = toolText(await callTool("search_laws_by_content", { query: "随意契約", group_by: "law", limit: 10 }));
+    assert.equal(grouped.count, 1);
+    assert.equal(grouped.results[0].label, "第2条");
+    assert.equal(grouped.results[0].heading_match, true);
+
+    const lawScope = toolText(await callTool("search_laws_by_content", { query: "随意契約", scope: "law", limit: 10 }));
+    assert.equal(lawScope.count, 1);
+    assert.equal(lawScope.results[0].label, "第2条");
+    assert.equal(lawScope.results[0].heading_match, true);
+    assert.equal(lawScope.results[0].matches.length, 1);
+    assert.equal(lawScope.results[0].matches[0].heading_match, true);
+    assert.equal(lawScope.results[0].matches[0].label, "第2条");
+  } finally {
+    restore();
+  }
+});
+
 test("law_id search reports that the global posting cap does not apply (#115)", async () => {
   const law = {
     id: "r122RG00000914",

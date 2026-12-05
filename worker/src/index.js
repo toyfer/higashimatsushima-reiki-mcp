@@ -691,15 +691,19 @@ function unitId(lawId, unit) {
 
 // A supplement's first line usually states its own amendment date and number
 // ("附則(令和7年12月4日規則第59号)"), which is what a reader needs to browse an
-// amendment trail. The original supplement carries no parenthetical, so fall
-// back to the law's structured history entry at the same position (history[0]
-// is the enactment, matching supplements[0]).
+// amendment trail. The original supplement carries no parenthetical; for that
+// one position the law's structured history is definitional (history[0] is
+// the enactment, matching supplements[0]), so fall back to it there only.
+// Amendment supplements normally carry their own parenthetical, and at any
+// later position a positional pairing could shift if an amendment added no
+// supplement — a neighbouring amendment's date would be worse than no date.
 function supplementDateInfo(law, supplements, position) {
   const firstLine = String(supplements[position] || "").split("\n")[0].trim();
   const match = /^附則\s*[(（]([^）)]{1,60})[)）]/.exec(firstLine);
   if (match) return match[1].trim();
+  if (position !== 0) return "";
   const history = Array.isArray(law.history) ? law.history : [];
-  const entry = history[position];
+  const entry = history[0];
   if (entry && typeof entry === "object" && entry.date) return `${entry.date}${entry.number || ""}`;
   return "";
 }
@@ -794,7 +798,7 @@ async function callTool(env, name, args) {
     const law = await fetchPagesJson(env, `/api/laws/${lawId}.json`, { allowNotFound: true });
     if (!law) {
       return textResult(
-        JSON.stringify({ law_id: lawId, found: false, reason: "not_found", message: "The published API has no law with this law_id." }, null, 2)
+        JSON.stringify({ law_id: lawId, found: false, articles: [], reason: "not_found", message: "The published API has no law with this law_id." }, null, 2)
       );
     }
     const sourceUrl = law.source_url || "";
@@ -887,7 +891,8 @@ async function callTool(env, name, args) {
           )
         );
       }
-      const selectedArticle = articleForReturn({ ...article, paragraphs: [{ ...paragraph, items: [item] }] }, includePlainText);
+      const { text: _fullText, ...articleRest } = article;
+      const selectedArticle = { ...articleRest, paragraphs: [{ ...paragraph, items: [item] }] };
       return textResult(
         JSON.stringify(
           {
@@ -901,7 +906,11 @@ async function callTool(env, name, args) {
         )
       );
     }
-    const selectedArticle = articleForReturn({ ...article, paragraphs: [paragraph] }, includePlainText);
+    // A selection returns exactly the selected paragraph/item: the article's
+    // joined text field covers the whole article, so it is dropped here even
+    // when include_plain_text is true (the paragraphs carry their own text).
+    const { text: _fullText, ...articleRest } = article;
+    const selectedArticle = { ...articleRest, paragraphs: [paragraph] };
     return textResult(
       JSON.stringify(
         {
@@ -1483,10 +1492,15 @@ async function callTool(env, name, args) {
         for (const entry of matched) {
           const nextMatchType = entry.approximate ? "approximate" : "exact";
           const existing = group.matches.get(entry.raw);
+          // Per-term heading match: this evidence entry is about entry.raw, so
+          // it is flagged only when the heading names that term, not any term.
+          const termObject = terms.find((term) => term.raw === entry.raw);
+          const entryHeadingMatch = termObject ? searchableText(row.heading || "").includes(termObject.normalized) : headingMatch;
           const better =
             !existing ||
             (existing.match_type === "approximate" && nextMatchType === "exact") ||
-            (existing.match_type === nextMatchType && score > existing._score);
+            (existing.match_type === nextMatchType && !existing.heading_match && entryHeadingMatch) ||
+            (existing.match_type === nextMatchType && Boolean(existing.heading_match) === entryHeadingMatch && score > existing._score);
           if (!better) continue;
           const window = buildSearchWindow(
             haystack,
@@ -1497,7 +1511,7 @@ async function callTool(env, name, args) {
             term: entry.raw,
             label: row.label,
             heading: row.heading || "",
-            heading_match: headingMatch,
+            heading_match: entryHeadingMatch,
             kind: row.kind || "",
             unit_id: unitId(lawId, { label: row.label, kind: row.kind, unitIndex: row.unit_index }),
             snippet: window.snippet,
@@ -1519,7 +1533,8 @@ async function callTool(env, name, args) {
         const better =
           !prev ||
           (prev.match_type === "approximate" && resultMatchType === "exact") ||
-          (prev.match_type === resultMatchType && score > prev.score);
+          (prev.match_type === resultMatchType && !prev.heading_match && headingMatch) ||
+          (prev.match_type === resultMatchType && Boolean(prev.heading_match) === headingMatch && score > prev.score);
         if (!better) return;
         const window = buildSearchWindow(haystack, termMatches, snippetWindow);
         chunkBestByLaw.set(row.law_id, {
@@ -1632,6 +1647,10 @@ async function callTool(env, name, args) {
     if (scope === "law") {
       for (const group of satisfiedLawGroups.values()) {
         const rawMatches = [...group.matches.values()];
+        // The headline entry stays the best-scoring evidence overall: the
+        // heading tier already decided which chunk represents each term in
+        // matches[], and demoting a resource-bearing appendix entry here
+        // would drop its resource from the response entirely.
         const primary =
           [...rawMatches].sort(
             (a, b) =>

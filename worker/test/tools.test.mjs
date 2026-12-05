@@ -202,6 +202,15 @@ test("get_article omits the duplicate joined text by default and returns it on r
     const selected = toolText(await callTool("get_article", { law_id: law.id, article_label: "第1条", paragraph: 1 }));
     assert.deepEqual(selected.selected, { paragraph: 1 });
     assert.ok(!("text" in selected.articles[0]));
+
+    // Even with include_plain_text: true, a selection must not widen to the
+    // whole article's joined text.
+    const selectedWithText = toolText(
+      await callTool("get_article", { law_id: law.id, article_label: "第1条", paragraph: 1, include_plain_text: true })
+    );
+    assert.deepEqual(selectedWithText.selected, { paragraph: 1 });
+    assert.ok(!("text" in selectedWithText.articles[0]));
+    assert.equal(selectedWithText.articles[0].paragraphs.length, 1);
   } finally {
     restore();
   }
@@ -270,6 +279,33 @@ test("get_toc lists articles, units, chapters, deleted headings, pagination, and
     assert.equal(emptyPayload.body_text_chars, 0);
     assert.equal(emptyPayload.preamble_count, 0);
     assert.equal(emptyPayload.body_text_preview, "");
+  } finally {
+    restore();
+  }
+});
+
+test("get_toc supplement labels never borrow a neighbouring amendment's date", async () => {
+  const law = {
+    ...SAMPLE_LAW,
+    id: "r122RG00000031",
+    supplements: [
+      "附則\nこの条例は、公布の日から施行する。",
+      "附則\nこの条例は、令和2年4月1日から施行する。",
+      "附則(令和5年4月1日条例第9号)\n改正規定。",
+    ],
+    // Deliberately misaligned: history[1] exists but must not label the bare
+    // second supplement; only position 0 may use the history fallback.
+    history: [
+      { date: "平成17年4月1日", number: "条例第2号" },
+      { date: "令和2年4月1日", number: "条例第99号" },
+    ],
+  };
+  const { impl } = pagesRouter({ "/api/laws/r122RG00000031.json": law });
+  const restore = mockFetch(impl);
+  try {
+    const payload = toolText(await callTool("get_toc", { law_id: law.id }));
+    assert.deepEqual(payload.supplements, ["附則1（平成17年4月1日条例第2号）", "附則2", "附則3（令和5年4月1日条例第9号）"]);
+    assert.equal(payload.history.length, 2);
   } finally {
     restore();
   }
