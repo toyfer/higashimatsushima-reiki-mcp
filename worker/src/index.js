@@ -689,6 +689,41 @@ function unitId(lawId, unit) {
   return `${lawId}#${unit.kind}-${unit.label}`;
 }
 
+// A supplement's first line usually states its own amendment date and number
+// ("附則(令和7年12月4日規則第59号)"), which is what a reader needs to browse an
+// amendment trail. The original supplement carries no parenthetical; for that
+// one position the law's structured history is definitional (history[0] is
+// the enactment, matching supplements[0]), so fall back to it there only.
+// Amendment supplements normally carry their own parenthetical, and at any
+// later position a positional pairing could shift if an amendment added no
+// supplement — a neighbouring amendment's date would be worse than no date.
+function supplementDateInfo(law, supplements, position) {
+  const firstLine = String(supplements[position] || "").split("\n")[0].trim();
+  const match = /^附則\s*[(（]([^）)]{1,60})[)）]/.exec(firstLine);
+  if (match) return match[1].trim();
+  if (position !== 0) return "";
+  const history = Array.isArray(law.history) ? law.history : [];
+  const entry = history[0];
+  if (entry && typeof entry === "object" && entry.date) return `${entry.date}${entry.number || ""}`;
+  return "";
+}
+
+function supplementLabel(law, supplements, position) {
+  const base = supplements.length > 1 ? `附則${position + 1}` : "附則";
+  const info = supplementDateInfo(law, supplements, position);
+  return info ? `${base}（${info}）` : base;
+}
+
+// The published article text field is the paragraphs joined into one string,
+// so returning both duplicates every article. Omit the joined text unless the
+// caller asked for it or the article has no structured paragraphs to lose.
+function articleForReturn(entry, includePlainText) {
+  if (includePlainText) return entry;
+  if (!entry || typeof entry !== "object" || !Array.isArray(entry.paragraphs) || entry.paragraphs.length === 0) return entry;
+  const { text: _text, ...rest } = entry;
+  return rest;
+}
+
 async function loadSearchManifest(env) {
   return fetchPagesJson(env, "/api/search/manifest.json", { allowNotFound: true });
 }
@@ -759,11 +794,11 @@ async function callTool(env, name, args) {
       throw invalidParams("paragraph is required when item is given");
     }
     const includePlainText =
-      input.include_plain_text === undefined ? true : input.include_plain_text !== false && String(input.include_plain_text) !== "false";
+      input.include_plain_text === undefined ? false : input.include_plain_text !== false && String(input.include_plain_text) !== "false";
     const law = await fetchPagesJson(env, `/api/laws/${lawId}.json`, { allowNotFound: true });
     if (!law) {
       return textResult(
-        JSON.stringify({ law_id: lawId, found: false, reason: "not_found", message: "The published API has no law with this law_id." }, null, 2)
+        JSON.stringify({ law_id: lawId, found: false, articles: [], reason: "not_found", message: "The published API has no law with this law_id." }, null, 2)
       );
     }
     const sourceUrl = law.source_url || "";
@@ -790,6 +825,7 @@ async function callTool(env, name, args) {
             article_label: canonicalArticleLabel(rawLabel),
             requested_article_label: rawLabel,
             found: false,
+            articles: [],
             article_count: articles.length,
             source_url: sourceUrl,
             ...summary,
@@ -812,14 +848,12 @@ async function callTool(env, name, args) {
     };
     const paragraphWanted = toPositiveInt(input.paragraph);
     const itemWanted = toPositiveInt(input.item);
+    // Every get_article response carries articles[]; a paragraph/item selection
+    // returns the same shape with the article's paragraphs narrowed to the
+    // selection and a top-level `selected` marker, instead of switching to a
+    // one-off top-level `paragraph` object.
     if (paragraphWanted === null) {
-      const returned = includePlainText
-        ? found
-        : found.map((entry) => {
-            if (!entry || typeof entry !== "object" || !Array.isArray(entry.paragraphs) || entry.paragraphs.length === 0) return entry;
-            const { text: _text, ...rest } = entry;
-            return rest;
-          });
+      const returned = found.map((entry) => articleForReturn(entry, includePlainText));
       return textResult(JSON.stringify({ ...base, found: true, articles: returned }, null, 2));
     }
     const paragraphs = Array.isArray(article.paragraphs) ? article.paragraphs : [];
@@ -830,6 +864,8 @@ async function callTool(env, name, args) {
           {
             ...base,
             found: false,
+            articles: [],
+            selected: { paragraph: paragraphWanted },
             available_paragraphs: paragraphs.map((entry) => Number(entry.number)),
           },
           null,
@@ -845,8 +881,9 @@ async function callTool(env, name, args) {
           JSON.stringify(
             {
               ...base,
-              paragraph: paragraphWanted,
               found: false,
+              articles: [],
+              selected: { paragraph: paragraphWanted, item: itemWanted },
               available_items: items.map((entry) => String(entry.label)),
             },
             null,
@@ -854,24 +891,33 @@ async function callTool(env, name, args) {
           )
         );
       }
+      const { text: _fullText, ...articleRest } = article;
+      const selectedArticle = { ...articleRest, paragraphs: [{ ...paragraph, items: [item] }] };
       return textResult(
         JSON.stringify(
           {
             ...base,
             found: true,
-            paragraph: { number: paragraphWanted, text: paragraph.text, items: [item] },
+            selected: { paragraph: paragraphWanted, item: itemWanted },
+            articles: [selectedArticle],
           },
           null,
           2
         )
       );
     }
+    // A selection returns exactly the selected paragraph/item: the article's
+    // joined text field covers the whole article, so it is dropped here even
+    // when include_plain_text is true (the paragraphs carry their own text).
+    const { text: _fullText, ...articleRest } = article;
+    const selectedArticle = { ...articleRest, paragraphs: [paragraph] };
     return textResult(
       JSON.stringify(
         {
           ...base,
           found: true,
-          paragraph: { number: paragraphWanted, text: paragraph.text, items },
+          selected: { paragraph: paragraphWanted },
+          articles: [selectedArticle],
         },
         null,
         2
@@ -908,6 +954,10 @@ async function callTool(env, name, args) {
           source_url: law.source_url || "",
           ...preambleSummary(law),
           supplement_count: supplements.length,
+          history: (Array.isArray(law.history) ? law.history : []).map((entry) => ({
+            date: (entry && entry.date) || "",
+            number: (entry && entry.number) || "",
+          })),
           appendix_table_count: tables.length,
           appendix_style_count: styles.length,
           offset,
@@ -932,7 +982,7 @@ async function callTool(env, name, args) {
             section: article.section || "",
             section_title: article.section_title || "",
           })),
-          supplements: supplements.map((_, position) => (supplements.length > 1 ? `附則${position + 1}` : "附則")),
+          supplements: supplements.map((_, position) => supplementLabel(law, supplements, position)),
           appendix_tables: tables.map((table, position) => {
             const firstLine = String(table || "").split("\n")[0].trim();
             return (firstLine || `別表${position + 1}`).slice(0, 40);
@@ -1167,16 +1217,21 @@ async function callTool(env, name, args) {
           .map((entry) => ({
             entry,
             matchType: entry.matched.every((match) => !match.approximate) ? "exact" : "approximate",
+            // An article whose heading names the term is normally the provision
+            // that governs it, so heading matches form their own ranking tier
+            // above raw term frequency (same idiom as exact-before-approximate).
+            headingMatch: terms.some((term) => searchableText(entry.unit.heading || "").includes(term.normalized)),
             score: scoreUnit(entry.unit.text, terms.flatMap((term) => term.bigrams)),
           }))
           .sort(
             (a, b) =>
               (a.matchType === "exact" ? 0 : 1) - (b.matchType === "exact" ? 0 : 1) ||
+              (b.headingMatch ? 1 : 0) - (a.headingMatch ? 1 : 0) ||
               b.score - a.score ||
               a.entry.unit.label.localeCompare(b.entry.unit.label)
           );
         truncated = scored.length > limit;
-        results = scored.slice(0, limit).map(({ entry, score }) => {
+        results = scored.slice(0, limit).map(({ entry, score, headingMatch }) => {
           const window = buildSearchWindow(entry.haystack, entry.matched.map((match) => windowMatch(entry, match)), snippetWindow);
           return {
             law_id: law.id,
@@ -1190,6 +1245,7 @@ async function callTool(env, name, args) {
             highlights: window.highlights,
             source_url: law.source_url || "",
             score,
+            heading_match: headingMatch,
             match_type: entry.matched.every((match) => !match.approximate) ? "exact" : "approximate",
             content_status: entry.unit.content_status || "complete",
             resource: formatResource(entry.unit.resource, law.source_url),
@@ -1414,6 +1470,10 @@ async function callTool(env, name, args) {
         return;
       }
       const score = Math.round((scores.get(index) || 0) * 10000) / 10000;
+      // A chunk whose article heading names the term is normally the provision
+      // that governs it; TF-IDF alone ranks incidental frequent mentions
+      // higher, so heading matches get their own tier in the final sort.
+      const headingMatch = terms.some((term) => searchableText(row.heading || "").includes(term.normalized));
       const termMatches = matched.map((entry) => ({
         term: entry.raw,
         startOrig: entry.start >= 0 ? haystack.map[entry.start] ?? -1 : -1,
@@ -1432,10 +1492,15 @@ async function callTool(env, name, args) {
         for (const entry of matched) {
           const nextMatchType = entry.approximate ? "approximate" : "exact";
           const existing = group.matches.get(entry.raw);
+          // Per-term heading match: this evidence entry is about entry.raw, so
+          // it is flagged only when the heading names that term, not any term.
+          const termObject = terms.find((term) => term.raw === entry.raw);
+          const entryHeadingMatch = termObject ? searchableText(row.heading || "").includes(termObject.normalized) : headingMatch;
           const better =
             !existing ||
             (existing.match_type === "approximate" && nextMatchType === "exact") ||
-            (existing.match_type === nextMatchType && score > existing._score);
+            (existing.match_type === nextMatchType && !existing.heading_match && entryHeadingMatch) ||
+            (existing.match_type === nextMatchType && Boolean(existing.heading_match) === entryHeadingMatch && score > existing._score);
           if (!better) continue;
           const window = buildSearchWindow(
             haystack,
@@ -1446,6 +1511,7 @@ async function callTool(env, name, args) {
             term: entry.raw,
             label: row.label,
             heading: row.heading || "",
+            heading_match: entryHeadingMatch,
             kind: row.kind || "",
             unit_id: unitId(lawId, { label: row.label, kind: row.kind, unitIndex: row.unit_index }),
             snippet: window.snippet,
@@ -1467,7 +1533,8 @@ async function callTool(env, name, args) {
         const better =
           !prev ||
           (prev.match_type === "approximate" && resultMatchType === "exact") ||
-          (prev.match_type === resultMatchType && score > prev.score);
+          (prev.match_type === resultMatchType && !prev.heading_match && headingMatch) ||
+          (prev.match_type === resultMatchType && Boolean(prev.heading_match) === headingMatch && score > prev.score);
         if (!better) return;
         const window = buildSearchWindow(haystack, termMatches, snippetWindow);
         chunkBestByLaw.set(row.law_id, {
@@ -1475,6 +1542,7 @@ async function callTool(env, name, args) {
           title: row.title,
           label: row.label,
           heading: row.heading || "",
+          heading_match: headingMatch,
           kind: row.kind || "",
           unit_id: unitId(row.law_id, { label: row.label, kind: row.kind, unitIndex: row.unit_index }),
           source_url: row.source_url || "",
@@ -1502,6 +1570,7 @@ async function callTool(env, name, args) {
         title: row.title,
         label: row.label,
         heading: row.heading || "",
+        heading_match: headingMatch,
         kind: row.kind || "",
         source_url: row.source_url || "",
         score,
@@ -1578,6 +1647,10 @@ async function callTool(env, name, args) {
     if (scope === "law") {
       for (const group of satisfiedLawGroups.values()) {
         const rawMatches = [...group.matches.values()];
+        // The headline entry stays the best-scoring evidence overall: the
+        // heading tier already decided which chunk represents each term in
+        // matches[], and demoting a resource-bearing appendix entry here
+        // would drop its resource from the response entirely.
         const primary =
           [...rawMatches].sort(
             (a, b) =>
@@ -1590,6 +1663,7 @@ async function callTool(env, name, args) {
           title: group.title,
           label: primary.label,
           heading: primary.heading || "",
+          heading_match: Boolean(primary.heading_match),
           kind: primary.kind || "",
           unit_id: primary.unit_id,
           source_url: group.source_url,
@@ -1612,10 +1686,14 @@ async function callTool(env, name, args) {
     if (skippedPerLaw > 0 && results.length < limit) reasons.add("max_results_per_law");
     // Exact evidence outranks approximate evidence regardless of score: an
     // appendix boosted approximate hit must not sit above the article that
-    // actually contains the phrase (issue #79).
+    // actually contains the phrase (issue #79). Within a match_type tier, an
+    // article whose heading names the term outranks body-only mentions: the
+    // heading is the provision that governs the term, while TF-IDF alone
+    // rewards incidental frequency.
     results.sort(
       (a, b) =>
         (a.match_type === "exact" ? 0 : 1) - (b.match_type === "exact" ? 0 : 1) ||
+        (b.heading_match ? 1 : 0) - (a.heading_match ? 1 : 0) ||
         b.score - a.score ||
         String(a.law_id).localeCompare(String(b.law_id))
     );
@@ -1673,6 +1751,12 @@ async function callTool(env, name, args) {
           index_cap_reached: indexCapReached,
           capped_terms: cappedTerms,
           completeness_note: completenessNote,
+          ...(indexCapReached
+            ? {
+                suggested_next:
+                  "At least one query term reached the prebuilt index posting cap (see capped_terms), so this global ranking can bury the ordinance that actually governs the term. Retry with law_id to scope the search to one ordinance (find candidate IDs with search_laws_by_title), raise limit, or set group_by=law to see the best hit per ordinance.",
+              }
+            : {}),
           index_caps: indexCaps,
           results,
         },
@@ -1711,7 +1795,7 @@ const TOOLS = [
     name: "search_laws_by_content",
     annotations: READ_ONLY_ANNOTATIONS,
     description:
-      "Two-stage body search over Higashimatsushima ordinances: bigram TF-IDF postings generate candidates, then each candidate chunk is verified against its full text. exact=true (default) keeps only chunks where every query term appears as a contiguous phrase, and a phrase that starts or ends with a digit must sit on a number boundary, so 600万円 does not match inside 3,600万円. exact=false still reports contiguous matches as match_type=exact and labels bigram-only hits approximate. Returns snippet with highlights, match_type, matched/unmatched terms, and completeness counters. Results are bounded: at most 50 postings per term in the index, 3 chunks per law per term, 46 Pages fetches and 300 examined candidates per call. scope=chunk requires all terms in one chunk; scope=law aggregates per ordinance and returns matches[] with the evidence chunk for each term. law_id restricts the search to one ordinance and reports the scope it actually applied. Snippets are excerpts only: confirm quoted text with get_article, get_unit, or get_law for a short or body-only ordinance. completeness covers only this call's fetch/scan budgets; index_cap_reached, capped_terms and completeness_note separately report whether a term reached the prebuilt 50-posting index cap, which completeness alone does not prove.",
+      "Two-stage body search over Higashimatsushima ordinances: bigram TF-IDF postings generate candidates, then each candidate chunk is verified against its full text. exact=true (default) keeps only chunks where every query term appears as a contiguous phrase, and a phrase that starts or ends with a digit must sit on a number boundary, so 600万円 does not match inside 3,600万円. exact=false still reports contiguous matches as match_type=exact and labels bigram-only hits approximate. Returns snippet with highlights, match_type, matched/unmatched terms, and completeness counters. Within a match_type tier, results whose article heading contains a query term (heading_match=true) rank above body-only mentions. Scores are normalized per call and are not comparable across calls. When index_cap_reached is true, a suggested_next field recommends how to scope the search so the governing ordinance is not buried. Results are bounded: at most 50 postings per term in the index, 3 chunks per law per term, 46 Pages fetches and 300 examined candidates per call. scope=chunk requires all terms in one chunk; scope=law aggregates per ordinance and returns matches[] with the evidence chunk for each term. law_id restricts the search to one ordinance and reports the scope it actually applied. Snippets are excerpts only: confirm quoted text with get_article, get_unit, or get_law for a short or body-only ordinance. completeness covers only this call's fetch/scan budgets; index_cap_reached, capped_terms and completeness_note separately report whether a term reached the prebuilt 50-posting index cap, which completeness alone does not prove.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1747,7 +1831,7 @@ const TOOLS = [
     name: "get_article",
     annotations: READ_ONLY_ANNOTATIONS,
     description:
-      "Fetch one article of an ordinance as confirmed body text for citation. article_label is normalized: 第１条, 1, 36の3の2, 第36条-3-2 and kanji forms such as 第二十三条 are accepted in addition to the exact label. Optionally select one paragraph (paragraph=2) and one item (item=2, requires paragraph) instead of the whole article. Every response carries source_url, data_version and content_current_date. By default paragraphs and the duplicate plain text field are both returned; set include_plain_text=false to omit the duplicate text when paragraphs are present and save tokens.",
+      "Fetch one article of an ordinance as confirmed body text for citation. article_label is normalized: 第１条, 1, 36の3の2, 第36条-3-2 and kanji forms such as 第二十三条 are accepted in addition to the exact label. Optionally select one paragraph (paragraph=2) and one item (item=2, requires paragraph) instead of the whole article; the response keeps the same articles[] shape, narrowed to the selection and marked with a top-level selected field. Every response carries source_url, data_version and content_current_date. By default each article's duplicate joined plain text field is omitted when structured paragraphs are present; set include_plain_text=true to include it as well.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1755,7 +1839,7 @@ const TOOLS = [
         article_label: { type: "string", description: "Article label such as 第1条; normalized forms such as 第１条, 1, 36の3の2, 第36条-3-2 and 第二十三条 are also accepted" },
         paragraph: { type: "number", description: "Optional paragraph number such as 2" },
         item: { type: "number", description: "Optional item number such as 2. Requires paragraph." },
-        include_plain_text: { type: "boolean", description: "Default true for compatibility. Set false to omit each article's duplicate joined text field when structured paragraphs are present, saving tokens." },
+        include_plain_text: { type: "boolean", description: "Default false. Set true to also include each article's duplicate joined text field; when structured paragraphs are present the text field only repeats them, so it is omitted by default to save tokens." },
         asof: { type: "string", description: "Unsupported: the service publishes only the current version" },
       },
       required: ["law_id", "article_label"],
@@ -1766,7 +1850,7 @@ const TOOLS = [
     name: "get_toc",
     annotations: READ_ONLY_ANNOTATIONS,
     description:
-      "Use this before get_article or get_unit on any ordinance whose size you do not know. Return the table of contents of one ordinance: source_url, article labels and headings with offset/limit pagination, plus supplement, appendix table and appendix_style (form) counts and labels. Also reports has_body_text, body_text_chars, preamble_count and body_text_preview, so an ordinance whose whole text lives in body_text/preamble (article_count 0) is distinguishable from an empty one: read those with get_law. resources carry both relative href/image_url and resolved href_url/image_full_url.",
+      "Use this before get_article or get_unit on any ordinance whose size you do not know. Return the table of contents of one ordinance: source_url, article labels and headings with offset/limit pagination, plus supplement, appendix table and appendix_style (form) counts and labels. Supplement labels carry their amendment date and ordinance number where the supplement states them, and a history array lists every amendment (date + number) so the amendment trail is browsable without fetching each supplement. Also reports has_body_text, body_text_chars, preamble_count and body_text_preview, so an ordinance whose whole text lives in body_text/preamble (article_count 0) is distinguishable from an empty one: read those with get_law. resources carry both relative href/image_url and resolved href_url/image_full_url.",
     inputSchema: {
       type: "object",
       properties: {
