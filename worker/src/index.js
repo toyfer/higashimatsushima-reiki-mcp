@@ -1725,6 +1725,21 @@ async function callTool(env, name, args) {
     );
     const cappedTerms = terms.filter((term) => term.bigrams.some((gram) => cappedGrams.has(gram))).map((term) => term.raw);
     const indexCapReached = cappedTerms.length > 0;
+    // A zero-hit AND over several terms gets loosening advice even when no
+    // cap fired: each term may exist on its own while never co-occurring,
+    // and without guidance the caller cannot tell that from a true absence.
+    const zeroHitAnd = results.length === 0 && operator === "AND" && terms.length > 1;
+    const suggestedNextParts = [];
+    if (indexCapReached) {
+      suggestedNextParts.push(
+        "At least one query term reached the prebuilt index posting cap (see capped_terms), so this global ranking can bury the ordinance that actually governs the term. Retry with law_id to scope the search to one ordinance (find candidate IDs with search_laws_by_title), raise limit, or set group_by=law to see the best hit per ordinance."
+      );
+    }
+    if (zeroHitAnd) {
+      suggestedNextParts.push(
+        "No chunk or ordinance matched all terms together, though each term may appear on its own. Loosen the query: drop a term and retry, scope the search with law_id to one ordinance (find candidate IDs with search_laws_by_title), or try scope=law so the terms only need to co-occur within one ordinance rather than one chunk."
+      );
+    }
     const completenessNote =
       coverageReasons.length > 0 && indexCapReached
         ? "Coverage is partial in two independent ways: this call stopped at a fetch/scan/shard budget, and at least one query term reached the prebuilt index posting cap (max_postings_per_term). Absence in the results is not proof that no ordinance contains the term."
@@ -1761,18 +1776,13 @@ async function callTool(env, name, args) {
           filtered_out_no_term: filteredOutNoTerm,
           filtered_out_exact: filteredOutExact,
           skipped_per_law: skippedPerLaw,
-          completeness: coverageReasons.length > 0 ? "partial" : "complete",
+          completeness: coverageReasons.length > 0 || indexCapReached ? "partial" : "complete",
           truncated: truncationReasons.length > 0,
           truncation_reasons: truncationReasons,
           index_cap_reached: indexCapReached,
           capped_terms: cappedTerms,
           completeness_note: completenessNote,
-          ...(indexCapReached
-            ? {
-                suggested_next:
-                  "At least one query term reached the prebuilt index posting cap (see capped_terms), so this global ranking can bury the ordinance that actually governs the term. Retry with law_id to scope the search to one ordinance (find candidate IDs with search_laws_by_title), raise limit, or set group_by=law to see the best hit per ordinance.",
-              }
-            : {}),
+          ...(suggestedNextParts.length > 0 ? { suggested_next: suggestedNextParts.join(" ") } : {}),
           index_caps: indexCaps,
           results,
         },
@@ -1811,7 +1821,7 @@ const TOOLS = [
     name: "search_laws_by_content",
     annotations: READ_ONLY_ANNOTATIONS,
     description:
-      "Two-stage body search over Higashimatsushima ordinances: bigram TF-IDF postings generate candidates, then each candidate chunk is verified against its full text. exact=true (default) keeps only chunks where every query term appears as a contiguous phrase, and a phrase that starts or ends with a digit must sit on a number boundary, so 600万円 does not match inside 3,600万円. exact=false still reports contiguous matches as match_type=exact and labels bigram-only hits approximate. Returns snippet with highlights, match_type, matched/unmatched terms, and completeness counters. Within a match_type tier, results whose article heading contains a query term (heading_match=true) rank above body-only mentions. Scores are normalized per call and are not comparable across calls. When index_cap_reached is true, a suggested_next field recommends how to scope the search so the governing ordinance is not buried. Results are bounded: at most 50 postings per term in the index, 3 chunks per law per term, 46 Pages fetches and 300 examined candidates per call. scope=chunk requires all terms in one chunk; scope=law aggregates per ordinance and returns matches[] with the evidence chunk for each term; in scope=law results the top-level snippet is omitted when it would duplicate a matches[] entry byte-for-byte (the result's unit_id identifies that entry), so read the representative snippet from matches[]. law_id restricts the search to one ordinance and reports the scope it actually applied. Snippets are excerpts only: confirm quoted text with get_article, get_unit, or get_law for a short or body-only ordinance. completeness covers only this call's fetch/scan budgets; index_cap_reached, capped_terms and completeness_note separately report whether a term reached the prebuilt 50-posting index cap, which completeness alone does not prove.",
+      "Two-stage body search over Higashimatsushima ordinances: bigram TF-IDF postings generate candidates, then each candidate chunk is verified against its full text. exact=true (default) keeps only chunks where every query term appears as a contiguous phrase, and a phrase that starts or ends with a digit must sit on a number boundary, so 600万円 does not match inside 3,600万円. exact=false still reports contiguous matches as match_type=exact and labels bigram-only hits approximate. Returns snippet with highlights, match_type, matched/unmatched terms, and completeness counters. Within a match_type tier, results whose article heading contains a query term (heading_match=true) rank above body-only mentions. Scores are normalized per call and are not comparable across calls. When index_cap_reached is true, a suggested_next field recommends how to scope the search so the governing ordinance is not buried. Results are bounded: at most 50 postings per term in the index, 3 chunks per law per term, 46 Pages fetches and 300 examined candidates per call. scope=chunk requires all terms in one chunk; scope=law aggregates per ordinance and returns matches[] with the evidence chunk for each term; in scope=law results the top-level snippet is omitted when it would duplicate a matches[] entry byte-for-byte (the result's unit_id identifies that entry), so read the representative snippet from matches[]. law_id restricts the search to one ordinance and reports the scope it actually applied. Snippets are excerpts only: confirm quoted text with get_article, get_unit, or get_law for a short or body-only ordinance. completeness is partial whenever this call stopped at a fetch/scan budget OR a term reached the prebuilt 50-posting index cap (index_cap_reached); capped_terms and completeness_note give the detail. A multi-term AND query with zero hits returns suggested_next with ways to loosen or scope the query, whether or not a cap was reached.",
     inputSchema: {
       type: "object",
       properties: {

@@ -261,6 +261,10 @@ test("exact verification blocks number-boundary false hits, ranks exact above ap
     assert.equal(zeroAnd.count, 0);
     assert.equal(zeroAnd.completeness, "complete");
     assert.ok(zeroAnd.filtered_out_no_term + zeroAnd.filtered_out_exact >= 1);
+    // Uncapped zero-hit AND still gets loosening advice.
+    assert.match(zeroAnd.suggested_next, /drop a term/);
+    assert.match(zeroAnd.suggested_next, /law_id/);
+    assert.match(zeroAnd.suggested_next, /scope=law/);
   } finally {
     restore();
   }
@@ -603,7 +607,7 @@ test("law_id scoped search ranks exact above approximate and upgrades law-scope 
 });
 
 
-test("index posting cap is visible separately from call completeness (#115)", async () => {
+test("index posting cap is visible and makes completeness partial (#115)", async () => {
   const chunks = [
     { i: 0, law_id: "r122RG00000911", title: "上限検証条例", label: "第1条", kind: "article", text: "随意契約の手続を定める。" },
     { i: 1, law_id: "r122RG00000912", title: "上限検証規則", label: "第1条", kind: "article", text: "随意契約の基準を定める。" },
@@ -613,13 +617,25 @@ test("index posting cap is visible separately from call completeness (#115)", as
   const restoreCapped = mockFetch(pagesRouter(cappedRoutes).impl);
   try {
     const capped = toolText(await callTool("search_laws_by_content", { query: "随意契約", limit: 10 }));
-    assert.equal(capped.completeness, "complete");
+    assert.equal(capped.completeness, "partial");
     assert.equal(capped.index_cap_reached, true);
     assert.deepEqual(capped.capped_terms, ["随意契約"]);
     assert.match(capped.completeness_note, /max_postings_per_term=2/);
     assert.match(capped.completeness_note, /do not treat absence as corpus-wide proof/);
     assert.match(capped.suggested_next, /law_id/);
     assert.match(capped.suggested_next, /group_by=law/);
+
+    // Capped zero-hit AND: completeness must not claim "complete" while the
+    // note warns absence is not proof, and both advice shapes are present.
+    const cappedZero = toolText(
+      await callTool("search_laws_by_content", { query: "随意契約 公募", operator: "AND", scope: "chunk", limit: 10 })
+    );
+    assert.equal(cappedZero.count, 0);
+    assert.equal(cappedZero.index_cap_reached, true);
+    assert.equal(cappedZero.completeness, "partial");
+    assert.match(cappedZero.suggested_next, /posting cap/);
+    assert.match(cappedZero.suggested_next, /drop a term/);
+    assert.match(cappedZero.suggested_next, /scope=law/);
   } finally {
     restoreCapped();
   }
