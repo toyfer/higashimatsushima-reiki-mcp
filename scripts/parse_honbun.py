@@ -168,6 +168,10 @@ class ExtractedLine:
     in_table_section: bool = False
     in_form_section: bool = False
     in_s_head: bool = False
+    # Index into _StructuredLineExtractor.tables for the outermost <table>
+    # this line was flushed inside of, or None outside any table. Lets the
+    # caller attach recovered table rows to the block the lines belong to.
+    table_index: int | None = None
 
 
 class _StructuredLineExtractor(HTMLParser):
@@ -178,6 +182,34 @@ class _StructuredLineExtractor(HTMLParser):
         self._skip = 0
         self.lines: list[ExtractedLine] = []
         self.seen_classes: set[str] = set()
+        # Recovered <table> structures in document order: tables[i] is a list
+        # of rows, each row a list of cell strings. A cell's paragraphs are
+        # joined with "\n" so flattening the rows reproduces the line stream
+        # the text path already produces for the same table. Span attributes
+        # are not expanded: each source cell appears exactly once, in order.
+        self.tables: list[list[list[str]]] = []
+        self._table_depth = 0
+        self._cur_table: list[list[str]] | None = None
+        self._cur_table_index: int | None = None
+        self._cur_row: list[str] | None = None
+        self._cur_cell: list[str] | None = None
+
+    def _close_cell(self) -> None:
+        if self._cur_cell is None:
+            return
+        if self._cur_row is not None:
+            self._cur_row.append("\n".join(self._cur_cell))
+        self._cur_cell = None
+
+    def _close_row(self) -> None:
+        self._close_cell()
+        if self._cur_row is None:
+            return
+        # The city emits an all-empty colspec row inside <thead>; it carries
+        # no text (the line path drops it too), so it is not a data row.
+        if self._cur_table is not None and any(cell.strip() for cell in self._cur_row):
+            self._cur_table.append(self._cur_row)
+        self._cur_row = None
 
     def _current_flags(self) -> tuple[bool, bool, bool, bool, bool]:
         in_table = False
@@ -214,8 +246,11 @@ class _StructuredLineExtractor(HTMLParser):
                 in_table_section=in_table_section,
                 in_form_section=in_form_section,
                 in_s_head=in_s_head,
+                table_index=self._cur_table_index if in_table else None,
             )
         )
+        if self._cur_cell is not None:
+            self._cur_cell.append(text)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -232,6 +267,23 @@ class _StructuredLineExtractor(HTMLParser):
         self.seen_classes.update(classes)
         if t not in _VOID_TAGS:
             self._stack.append((t, classes))
+        # Table structure recovery. Only the outermost table is structured;
+        # a nested table's text still flows into the enclosing cell's lines.
+        if t == "table":
+            self._table_depth += 1
+            if self._table_depth == 1:
+                self._cur_table = []
+                self.tables.append(self._cur_table)
+                self._cur_table_index = len(self.tables) - 1
+                self._cur_row = None
+                self._cur_cell = None
+        elif self._table_depth == 1 and t == "tr":
+            self._close_row()
+            self._cur_row = []
+        elif self._table_depth == 1 and t in {"td", "th"} and self._cur_row is not None:
+            self._flush()
+            self._close_cell()
+            self._cur_cell = []
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -239,6 +291,18 @@ class _StructuredLineExtractor(HTMLParser):
             self._skip -= 1
         if t in {"p", "div", "tr", "li"}:
             self._flush()
+        if self._table_depth == 1 and t in {"td", "th"}:
+            self._flush()
+            self._close_cell()
+        elif self._table_depth == 1 and t == "tr":
+            self._close_row()
+        elif t == "table" and self._table_depth >= 1:
+            if self._table_depth == 1:
+                self._flush()
+                self._close_row()
+                self._cur_table = None
+                self._cur_table_index = None
+            self._table_depth -= 1
         for idx in range(len(self._stack) - 1, -1, -1):
             if self._stack[idx][0] == t:
                 del self._stack[idx:]
@@ -249,7 +313,9 @@ class _StructuredLineExtractor(HTMLParser):
             self._buf.append(data)
 
 
-def extract_structured_lines(html: str) -> tuple[list[ExtractedLine], str, frozenset[str]]:
+def extract_structured_lines(
+    html: str,
+) -> tuple[list[ExtractedLine], str, frozenset[str], list[list[list[str]]]]:
     match = PRIMARY_RE.search(html)
     scope = match.group(0) if match else html
     cleaned = TOC_TITLE_RE.sub("", TOC_ITEM_RE.sub("", scope))
@@ -257,11 +323,11 @@ def extract_structured_lines(html: str) -> tuple[list[ExtractedLine], str, froze
     parser.feed(cleaned)
     parser.close()
     parser._flush()
-    return parser.lines, scope, frozenset(parser.seen_classes)
+    return parser.lines, scope, frozenset(parser.seen_classes), parser.tables
 
 
 def extract_lines(html: str) -> tuple[list[str], str]:
-    items, scope, _classes = extract_structured_lines(html)
+    items, scope, _classes, _tables = extract_structured_lines(html)
     return [item.text for item in items], scope
 
 
@@ -430,7 +496,7 @@ def parse_history(html: str) -> list[dict[str, str]]:
 
 
 def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = "") -> dict[str, Any]:
-    line_items, _scope, seen_classes = extract_structured_lines(html)
+    line_items, _scope, seen_classes, tables = extract_structured_lines(html)
     lines = [item.text for item in line_items]
     has_article_markup = "article" in seen_classes
     has_table_section_markup = "table_section" in seen_classes
@@ -472,6 +538,13 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
     articles: list[dict[str, Any]] = []
     supplements: list[str] = []
     appendix_tables: list[str] = []
+    # Parallel to appendix_tables: the recovered HTML table rows for each
+    # entry, or None when the entry has no <table> structure (a downloadable
+    # file, or text rendered as plain paragraphs). Kept parallel, like
+    # appendix_table_resource_index, so existing consumers of the string
+    # list are untouched.
+    appendix_table_rows: list[list[list[str]] | None] = []
+    last_attached_table: int | None = None
     appendix_styles: list[str] = []
     # A chapter and a section are tracked separately: entering a section used
     # to overwrite the chapter, so articles under any section lost theirs (#81).
@@ -494,6 +567,12 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
             current_article["text"] = "\n".join(current_article.pop("_lines")).strip()
             articles.append(current_article)
             current_article = None
+
+    def start_appendix_table(line_text: str) -> None:
+        nonlocal last_attached_table
+        appendix_tables.append(line_text)
+        appendix_table_rows.append(None)
+        last_attached_table = None
 
     def absorb_deferred_heading() -> None:
         """Attach a held-back heading to the block that is ending.
@@ -627,7 +706,7 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
                 absorb_deferred_heading()
                 flush_article()
                 mode = "appendix"
-                appendix_tables.append(line)
+                start_appendix_table(line)
                 continue
 
             if item.in_form_section:
@@ -641,7 +720,7 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
                     absorb_deferred_heading()
                     flush_article()
                     mode = "appendix"
-                    appendix_tables.append(line)
+                    start_appendix_table(line)
                     continue
 
             starts_supplement = (
@@ -667,7 +746,7 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
                     absorb_deferred_heading()
                     flush_article()
                     mode = "appendix"
-                    appendix_tables.append(line)
+                    start_appendix_table(line)
                     continue
                 if mode in {"article", "supplement"} and APPENDIX_TITLE_HINT_RE.match(line):
                     structure_warnings.append(f"appendix_marker_unparsed:{line[:30]}")
@@ -676,7 +755,24 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
                 current_article["_lines"].append(deferred_heading)
             elif not pending_heading:
                 pending_heading = deferred_heading
-            deferred_heading = "" 
+            deferred_heading = ""
+
+        # Attach the recovered rows of a <table> to the appendix entry whose
+        # lines it produced. Only the first line of each table triggers the
+        # attach; a second table in the same entry extends the rows.
+        if (
+            item.table_index is not None
+            and mode == "appendix"
+            and appendix_tables
+            and item.table_index != last_attached_table
+        ):
+            recovered = tables[item.table_index]
+            if recovered:
+                if appendix_table_rows[-1] is None:
+                    appendix_table_rows[-1] = [list(row) for row in recovered]
+                else:
+                    appendix_table_rows[-1].extend(list(row) for row in recovered)
+            last_attached_table = item.table_index
 
         if mode == "preamble":
             preamble.append(line)
@@ -758,6 +854,7 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
         "article_count": len(articles),
         "supplements": supplements,
         "appendix_tables": appendix_tables,
+        "appendix_table_rows": appendix_table_rows,
         "appendix_styles": appendix_styles,
         "chapters": chapters,
         "deleted_headings": deleted_headings,

@@ -126,6 +126,23 @@ class ValidateBuiltApiTest(unittest.TestCase):
             index = [write_law(api_root, "r122RG00000002", "v1")]
             self.assertEqual(validate_built_api(api_root, index, "v1"), [])
 
+    def test_appendix_table_rows_must_stay_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            api_root = Path(tmp) / "api"
+            index = [write_law(api_root, "r122RG00000002", "v1")]
+            law_path = api_root / "laws" / "r122RG00000002.json"
+            law = json.loads(law_path.read_text(encoding="utf-8"))
+            law["appendix_tables"] = ["別表(第2条関係)\n号\n金額"]
+            law["appendix_table_rows"] = [[["号", "金額"]]]
+            law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(validate_built_api(api_root, index, "v1"), [])
+            law["appendix_table_rows"] = [None, None]
+            law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("bad_appendix_table_rows:r122RG00000002", validate_built_api(api_root, index, "v1"))
+            law["appendix_table_rows"] = [[["号", 300]]]
+            law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("bad_appendix_table_rows:r122RG00000002", validate_built_api(api_root, index, "v1"))
+
     def test_missing_law_file_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             api_root = Path(tmp) / "api"

@@ -672,6 +672,47 @@ class StructureBoundaryAndTableContextTest(unittest.TestCase):
         self.assertIn("別表第1に準ずる。", law["appendix_tables"][2])
         self.assertEqual(law["parse_warnings"], [])
 
+        # Rows are recovered per appendix entry from its own <table> only:
+        # the tables inside 第12条 and the first 附則 keep their text in those
+        # blocks and never leak into appendix_table_rows.
+        self.assertEqual(
+            law["appendix_table_rows"],
+            [
+                [["切替内容"]],
+                [["10a当たり 3,000円"]],
+                [["別表第1に規定する地域", "別表第1に準ずる。"]],
+            ],
+        )
+        # Flattening the rows reproduces the appendix text lines after the
+        # label line, so rows and text can never disagree.
+        for text, rows in zip(law["appendix_tables"], law["appendix_table_rows"]):
+            flat = [line for row in rows for cell in row for line in cell.split("\n")]
+            self.assertEqual(flat, text.split("\n")[1:])
+
+    def test_appendix_rows_skip_colspec_keep_paragraphs_and_raw_rowspan(self) -> None:
+        html = primary_page(
+            "東松島市手数料テスト条例",
+            '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<thead><tr class="fixed-colspec"><td style="width:6%"></td><td style="width:94%"></td></tr></thead>'
+            '<tr><td><p class="p">号</p></td><td><p class="p">金額</p></td></tr>'
+            '<tr><td rowspan="2"><p class="p">1</p></td><td><p class="p">第一行</p><p class="p">第二行</p></td></tr>'
+            '<tr><td><p class="p">追加行</p></td></tr>'
+            '</table></div></div></div></div>',
+        )
+        law = parse_honbun(html, law_id="r122RG00000070", source_url="https://example.test/70.html")
+        self.assertEqual(len(law["appendix_tables"]), 1)
+        # The all-empty colspec row is dropped, a multi-paragraph cell keeps
+        # its paragraphs joined by "\n", and the rowspan cell appears once,
+        # in its source row (spans are not expanded).
+        self.assertEqual(
+            law["appendix_table_rows"],
+            [[["号", "金額"], ["1", "第一行\n第二行"], ["追加行"]]],
+        )
+        flat = [line for row in law["appendix_table_rows"][0] for cell in row for line in cell.split("\n")]
+        self.assertEqual(flat, law["appendix_tables"][0].split("\n")[1:])
+
     def test_fallback_regex_guards_for_plain_html_without_semantic_classes(self) -> None:
         html = primary_page(
             "簡易HTMLテスト条例",
@@ -695,6 +736,8 @@ class StructureBoundaryAndTableContextTest(unittest.TestCase):
         self.assertEqual(len(law["appendix_tables"]), 1)
         self.assertTrue(law["appendix_tables"][0].startswith("別表第1(第1条関係)"))
         self.assertEqual(law["parse_warnings"], [])
+        # A text-only appendix (no <table> in the source) carries no rows.
+        self.assertEqual(law["appendix_table_rows"], [None])
 
     def test_annex_appendix_does_not_steal_unnumbered_main_appendix_resource(self) -> None:
         html = primary_page(

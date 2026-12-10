@@ -94,6 +94,29 @@ def validate_built_api(api_root: Path, index: list[dict[str, Any]], data_version
             value = data.get(field)
             if value is not None and not isinstance(value, list):
                 problems.append(f"bad_{field}_type:{law_id}")
+        # appendix_table_rows must stay parallel to appendix_tables: one
+        # entry per table, each either null or a list of rows of cell
+        # strings, or the Worker's get_unit would serve misaligned rows.
+        rows_value = data.get("appendix_table_rows")
+        if rows_value is not None:
+            tables_value = data.get("appendix_tables")
+            if (
+                not isinstance(rows_value, list)
+                or not isinstance(tables_value, list)
+                or len(rows_value) != len(tables_value)
+                or any(
+                    entry is not None
+                    and (
+                        not isinstance(entry, list)
+                        or any(
+                            not isinstance(row, list) or any(not isinstance(cell, str) for cell in row)
+                            for row in entry
+                        )
+                    )
+                    for entry in rows_value
+                )
+            ):
+                problems.append(f"bad_appendix_table_rows:{law_id}")
         articles = data.get("articles")
         if not isinstance(articles, list):
             problems.append(f"bad_articles_type:{law_id}")
