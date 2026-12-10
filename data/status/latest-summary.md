@@ -1,6 +1,6 @@
 ## Higashimatsushima ordinance daily check
 
-- Checked at UTC: `2026-12-09T03:43:23.236516+00:00`
+- Checked at UTC: `2026-12-10T07:37:08.409292+00:00`
 - Menu: https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_menu.html
 - Current date on site: `令和8年10月26日`
 - Changed: `false`
