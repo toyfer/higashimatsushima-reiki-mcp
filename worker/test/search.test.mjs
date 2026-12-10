@@ -277,6 +277,13 @@ test("scope and group_by combinations (law/AND, law/OR, chunk/group_by=law) and 
     assert.deepEqual(twoProof.matched_terms.sort(), ["600万円", "随意契約"]);
     assert.equal(lawAnd.group_by, "law");
 
+    // scope=law must not ship the representative snippet twice: the
+    // top-level snippet duplicates a matches[] entry byte-for-byte, so it
+    // is omitted and the evidence lives only in matches[] (unit_id points
+    // at the representative entry).
+    assert.ok(!("snippet" in twoProof));
+    assert.ok(twoProof.matches.some((m) => m.unit_id === twoProof.unit_id && m.snippet));
+
     const lawOr = toolText(await callTool("search_laws_by_content", { query: "随意契約 600万円", scope: "law", operator: "OR", limit: 20 }));
     const partialLaw = lawOr.results.find((r) => r.law_id === "r122RG00000033");
     assert.ok(partialLaw);
@@ -296,6 +303,19 @@ test("scope and group_by combinations (law/AND, law/OR, chunk/group_by=law) and 
     assert.equal(appResource.results[0].content_status, "external_resource_only");
     assert.equal(appResource.results[0].resource?.href, "honbun_2.rtf");
     assert.equal(appResource.results[0].matches.length, 2);
+    assert.ok(
+      !("snippet" in appResource.results[0]) ||
+        !appResource.results[0].matches.some((m) => m.snippet === appResource.results[0].snippet)
+    );
+
+    for (const result of [...lawAnd.results, ...lawOr.results, ...appResource.results]) {
+      assert.ok(Array.isArray(result.matches) && result.matches.length > 0);
+      assert.ok(
+        !("snippet" in result) || !result.matches.some((m) => m.snippet === result.snippet),
+        `duplicated snippet for ${result.law_id}`
+      );
+      assert.ok(result.matches.some((m) => m.unit_id === result.unit_id && m.snippet));
+    }
 
     const headingOnly = toolText(await callTool("search_laws_by_content", { query: "別表第4" }));
     assert.equal(headingOnly.results[0].snippet, "別表第4(第21条関係)");
@@ -362,6 +382,9 @@ test("law_id scoped search searches only that ordinance, preserves resource/unit
     assert.equal(row.content_status, "external_resource_only");
     assert.equal(row.resource?.href, "honbun_2.rtf");
     assert.equal(row.matches[0].resource?.href, "honbun_2.rtf");
+    // The law_id-scoped scope=law path de-duplicates the same way: no
+    // top-level snippet byte-identical to a matches[] entry.
+    assert.ok(!("snippet" in row) || !row.matches.some((m) => m.snippet === row.snippet));
 
     const headingDedup = toolText(await callTool("search_laws_by_content", { query: "別表第2", law_id: "r122RG00000002" }));
     const appRow = headingDedup.results.find((item) => item.kind === "appendix_table");

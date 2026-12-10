@@ -136,15 +136,21 @@ test("Python parse_honbun + search_index output works end-to-end in the Worker",
     assert.equal(globalAppendix.count, 1);
     assert.equal(globalAppendix.results[0].unit_id, "r122RG00001013#appendix_table-1");
     assert.equal(globalAppendix.results[0].match_type, "exact");
-    const [appHl] = globalAppendix.results[0].highlights;
-    assert.equal(globalAppendix.results[0].snippet.slice(appHl.start, appHl.end), "詳細区分表");
+    // The representative snippet lives only in matches[] now: the top-level
+    // copy duplicated it byte-for-byte and is omitted.
+    assert.ok(!("snippet" in globalAppendix.results[0]));
+    const appPrimary = globalAppendix.results[0].matches.find((m) => m.unit_id === globalAppendix.results[0].unit_id);
+    const [appHl] = appPrimary.highlights;
+    assert.equal(appPrimary.snippet.slice(appHl.start, appHl.end), "詳細区分表");
 
     const globalBoundary = toolText(await callTool("search_laws_by_content", { query: "被害認定基準", scope: "law" }));
     assert.equal(globalBoundary.count, 1);
     assert.equal(globalBoundary.results[0].unit_id, "r122RG00001013#appendix_table-1");
     assert.equal(globalBoundary.results[0].match_type, "exact");
-    const [bHl] = globalBoundary.results[0].highlights;
-    assert.equal(globalBoundary.results[0].snippet.slice(bHl.start, bHl.end), "被害認定基準");
+    assert.ok(!("snippet" in globalBoundary.results[0]));
+    const bPrimary = globalBoundary.results[0].matches.find((m) => m.unit_id === globalBoundary.results[0].unit_id);
+    const [bHl] = bPrimary.highlights;
+    assert.equal(bPrimary.snippet.slice(bHl.start, bHl.end), "被害認定基準");
 
     const globalSupp = toolText(await callTool("search_laws_by_content", { query: "この要綱", scope: "law" }));
     assert.equal(globalSupp.count, 1);

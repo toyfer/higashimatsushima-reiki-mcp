@@ -1050,6 +1050,12 @@ async function callTool(env, name, args) {
     const unitResource =
       kind === "appendix_table" ? appendixResource(law, n - 1) : kind === "appendix_style" ? styleResource(law, n - 1, text) : null;
     const contentStatus = (kind === "appendix_table" || kind === "appendix_style") && unitResource && !text.includes("\n") ? "external_resource_only" : "complete";
+    // Appendix tables additionally carry the row/cell structure recovered
+    // from the source HTML table (appendix_table_rows, parallel to
+    // appendix_tables). text stays the flattened form for back-compat;
+    // rows is present only when the published data carries structure.
+    const tableRows =
+      kind === "appendix_table" && Array.isArray(law.appendix_table_rows) ? law.appendix_table_rows[n - 1] : null;
     return textResult(
       JSON.stringify(
         {
@@ -1063,6 +1069,7 @@ async function callTool(env, name, args) {
           label,
           found: true,
           text,
+          ...(Array.isArray(tableRows) && tableRows.length ? { rows: tableRows } : {}),
           content_status: contentStatus,
           resource: formatResource(unitResource, law.source_url),
           source_url: law.source_url || "",
@@ -1181,6 +1188,11 @@ async function callTool(env, name, args) {
         const first = evidenceList.find((item) => item.match_type === "exact") || evidenceList[0] || null;
         const satisfied = operator === "AND" ? terms.every((term) => evidence.has(term.raw)) : evidence.size > 0;
         if (satisfied && first) {
+          // The headline snippet is the first evidence entry's snippet, so
+          // shipping it again at the top level sends the same text twice.
+          // Drop the top-level copy when a matches[] entry already carries
+          // it byte-identically; unit_id above points at that entry.
+          const firstDuplicated = evidenceList.some((item) => item.snippet === first.snippet);
           results = [
             {
               law_id: law.id,
@@ -1191,8 +1203,7 @@ async function callTool(env, name, args) {
               unit_id: first.unit_id,
               source_url: law.source_url || "",
               score: 1,
-              snippet: first.snippet,
-              highlights: first.highlights,
+              ...(firstDuplicated ? {} : { snippet: first.snippet, highlights: first.highlights }),
               match_type: evidenceList.every((item) => item.match_type === "exact") ? "exact" : "approximate",
               content_status: first.content_status || "complete",
               resource: first.resource || null,
@@ -1658,6 +1669,12 @@ async function callTool(env, name, args) {
               b._score - a._score
           )[0] || rawMatches[0];
         const groupMatches = rawMatches.map(({ _score, ...clean }) => clean);
+        // The headline snippet is the primary match's snippet, so shipping
+        // it again at the top level sends the same text twice in every
+        // scope=law result. Drop the top-level copy when a matches[] entry
+        // already carries it byte-identically; unit_id above points at
+        // that entry, and matches[] stays the evidence array.
+        const primaryDuplicated = groupMatches.some((item) => item.snippet === primary.snippet);
         results.push({
           law_id: group.law_id,
           title: group.title,
@@ -1668,8 +1685,7 @@ async function callTool(env, name, args) {
           unit_id: primary.unit_id,
           source_url: group.source_url,
           score: group.score,
-          snippet: primary.snippet,
-          highlights: primary.highlights,
+          ...(primaryDuplicated ? {} : { snippet: primary.snippet, highlights: primary.highlights }),
           match_type: groupMatches.every((item) => item.match_type === "exact") ? "exact" : "approximate",
           content_status: primary.content_status || "complete",
           resource: primary.resource || null,
@@ -1795,7 +1811,7 @@ const TOOLS = [
     name: "search_laws_by_content",
     annotations: READ_ONLY_ANNOTATIONS,
     description:
-      "Two-stage body search over Higashimatsushima ordinances: bigram TF-IDF postings generate candidates, then each candidate chunk is verified against its full text. exact=true (default) keeps only chunks where every query term appears as a contiguous phrase, and a phrase that starts or ends with a digit must sit on a number boundary, so 600万円 does not match inside 3,600万円. exact=false still reports contiguous matches as match_type=exact and labels bigram-only hits approximate. Returns snippet with highlights, match_type, matched/unmatched terms, and completeness counters. Within a match_type tier, results whose article heading contains a query term (heading_match=true) rank above body-only mentions. Scores are normalized per call and are not comparable across calls. When index_cap_reached is true, a suggested_next field recommends how to scope the search so the governing ordinance is not buried. Results are bounded: at most 50 postings per term in the index, 3 chunks per law per term, 46 Pages fetches and 300 examined candidates per call. scope=chunk requires all terms in one chunk; scope=law aggregates per ordinance and returns matches[] with the evidence chunk for each term. law_id restricts the search to one ordinance and reports the scope it actually applied. Snippets are excerpts only: confirm quoted text with get_article, get_unit, or get_law for a short or body-only ordinance. completeness covers only this call's fetch/scan budgets; index_cap_reached, capped_terms and completeness_note separately report whether a term reached the prebuilt 50-posting index cap, which completeness alone does not prove.",
+      "Two-stage body search over Higashimatsushima ordinances: bigram TF-IDF postings generate candidates, then each candidate chunk is verified against its full text. exact=true (default) keeps only chunks where every query term appears as a contiguous phrase, and a phrase that starts or ends with a digit must sit on a number boundary, so 600万円 does not match inside 3,600万円. exact=false still reports contiguous matches as match_type=exact and labels bigram-only hits approximate. Returns snippet with highlights, match_type, matched/unmatched terms, and completeness counters. Within a match_type tier, results whose article heading contains a query term (heading_match=true) rank above body-only mentions. Scores are normalized per call and are not comparable across calls. When index_cap_reached is true, a suggested_next field recommends how to scope the search so the governing ordinance is not buried. Results are bounded: at most 50 postings per term in the index, 3 chunks per law per term, 46 Pages fetches and 300 examined candidates per call. scope=chunk requires all terms in one chunk; scope=law aggregates per ordinance and returns matches[] with the evidence chunk for each term; in scope=law results the top-level snippet is omitted when it would duplicate a matches[] entry byte-for-byte (the result's unit_id identifies that entry), so read the representative snippet from matches[]. law_id restricts the search to one ordinance and reports the scope it actually applied. Snippets are excerpts only: confirm quoted text with get_article, get_unit, or get_law for a short or body-only ordinance. completeness covers only this call's fetch/scan budgets; index_cap_reached, capped_terms and completeness_note separately report whether a term reached the prebuilt 50-posting index cap, which completeness alone does not prove.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1867,7 +1883,7 @@ const TOOLS = [
     name: "get_unit",
     annotations: READ_ONLY_ANNOTATIONS,
     description:
-      "Fetch one appendix table, supplement, or appendix style (form) of an ordinance as confirmed body text without loading the whole ordinance: kind=appendix_table (aliases beppyo, table), supplement (alias suppl), or appendix_style (aliases style, form), with a 1-based n matching get_toc counts. The response carries source_url and, for a downloadable form/table, resource with both the published relative href/image_url and resolved href_url/image_full_url; content_status=external_resource_only means the body lives in that file.",
+      "Fetch one appendix table, supplement, or appendix style (form) of an ordinance as confirmed body text without loading the whole ordinance: kind=appendix_table (aliases beppyo, table), supplement (alias suppl), or appendix_style (aliases style, form), with a 1-based n matching get_toc counts. For kind=appendix_table, the response also carries rows (an array of rows, each an array of cell strings, recovered from the source HTML table; a cell with several paragraphs joins them with newlines, and span cells appear once in their source row) when the published data carries the table structure; text remains the flattened newline-joined form. The response carries source_url and, for a downloadable form/table, resource with both the published relative href/image_url and resolved href_url/image_full_url; content_status=external_resource_only means the body lives in that file.",
     inputSchema: {
       type: "object",
       properties: {

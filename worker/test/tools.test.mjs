@@ -325,6 +325,20 @@ test("get_unit returns appendix/supplement units, accepts aliases, and resolves 
     appendix_tables: ["別表第1(第2条関係)"],
     resources: [{ ...TABLE_RESOURCE, label: "別表第1(第2条関係)", table_number: 1, seq: 1 }],
   };
+  const rowsLaw = {
+    ...SAMPLE_LAW,
+    id: "r122RG00000013",
+    appendix_tables: ["別表(第2条関係)\n号\n金額\n1\n300円", "別表第2(第5条関係)"],
+    appendix_table_rows: [
+      [
+        ["号", "金額"],
+        ["1", "300円"],
+      ],
+      null,
+    ],
+    resources: [],
+    appendix_table_resource_index: [null, null],
+  };
   const brokenMappingLaw = {
     ...SAMPLE_LAW,
     id: "r122RG00000012",
@@ -337,6 +351,7 @@ test("get_unit returns appendix/supplement units, accepts aliases, and resolves 
     "/api/laws/r122RG00000010.json": mappedLaw,
     "/api/laws/r122RG00000011.json": legacyLaw,
     "/api/laws/r122RG00000012.json": brokenMappingLaw,
+    "/api/laws/r122RG00000013.json": rowsLaw,
   });
   const restore = mockFetch(impl);
   try {
@@ -374,6 +389,19 @@ test("get_unit returns appendix/supplement units, accepts aliases, and resolves 
     const outOfRange = toolText(await callTool("get_unit", { law_id: brokenMappingLaw.id, kind: "appendix_table", n: 1 }));
     assert.equal(outOfRange.resource, null);
     assert.equal(outOfRange.content_status, "complete");
+
+    // appendix_table_rows surfaces as rows alongside the unchanged flat
+    // text; a null entry (no recovered structure) omits rows entirely.
+    const withRows = toolText(await callTool("get_unit", { law_id: rowsLaw.id, kind: "appendix_table", n: 1 }));
+    assert.deepEqual(withRows.rows, [
+      ["号", "金額"],
+      ["1", "300円"],
+    ]);
+    assert.equal(withRows.text, rowsLaw.appendix_tables[0]);
+    const withoutRows = toolText(await callTool("get_unit", { law_id: rowsLaw.id, kind: "appendix_table", n: 2 }));
+    assert.ok(!("rows" in withoutRows));
+    const noRowsData = toolText(await callTool("get_unit", { law_id: mappedLaw.id, kind: "appendix_table", n: 1 }));
+    assert.ok(!("rows" in noRowsData));
   } finally {
     restore();
   }
