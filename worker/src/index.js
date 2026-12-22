@@ -2009,7 +2009,14 @@ async function handleMcpImpl(request, env, enforceAuth) {
   if (request.method !== "POST") {
     return jsonResponse({ error: "Method not allowed. Use POST for JSON-RPC." }, 405);
   }
-  if (enforceAuth && env && env.AUTH_TOKEN) {
+  if (enforceAuth) {
+    // Fail closed (SPEC §3.3): this handler is the legacy fallback reached
+    // when the OAuth layer or its KV binding is unavailable, so an unset
+    // AUTH_TOKEN must refuse instead of serving POST /mcp. The
+    // OAuth-validated path (handleMcpCore) passes enforceAuth=false.
+    if (!env || !env.AUTH_TOKEN) {
+      return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: server authentication is not configured" } }, 503);
+    }
     const authorization = request.headers.get("authorization") || "";
     if (!(await bearerOk(authorization, env.AUTH_TOKEN))) {
       return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: missing or invalid Bearer token" } }, 401);
@@ -2323,9 +2330,10 @@ function oauthProviderFor(lib, origin) {
 
 async function oauthFetch(request, env, ctx) {
   // Without the KV binding the provider cannot store clients or tokens; fall
-  // back to the legacy handler instead of failing open or erroring. This is
-  // also what keeps the plain-Node test suite (no KV, no workerd modules) on
-  // the exact pre-OAuth behaviour.
+  // back to the legacy handler instead of erroring. The legacy handler fails
+  // closed when AUTH_TOKEN is unset (SPEC §3.3), so this fallback never
+  // serves POST /mcp unauthenticated; the plain-Node test suite (no KV, no
+  // workerd modules) authenticates with a fixture AUTH_TOKEN instead.
   if (!env || !env.OAUTH_KV) return handleLegacyFetch(request, env);
   let lib;
   try {

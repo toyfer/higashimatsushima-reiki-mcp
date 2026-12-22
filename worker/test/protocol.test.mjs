@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
-import { mockFetch, pagesJson, request } from "./helpers.mjs";
+import { AUTH_ENV, mockFetch, pagesJson, request } from "./helpers.mjs";
 
 test("notifications return 202 with empty body and do not execute tools", async () => {
   let called = false;
@@ -18,7 +18,7 @@ test("notifications return 202 with empty body and do not execute tools", async 
       { jsonrpc: "2.0", method: "tools/call", params: { name: "reiki_status", arguments: {} } },
     ];
     for (const message of notifications) {
-      const res = await worker.fetch(request("/mcp", message), {});
+      const res = await worker.fetch(request("/mcp", message), AUTH_ENV);
       assert.equal(res.status, 202, JSON.stringify(message));
       assert.equal(await res.text(), "");
     }
@@ -37,7 +37,7 @@ test("mixed batch returns only non-notification responses and rejects empty batc
         { jsonrpc: "2.0", method: "ping" },
         { jsonrpc: "2.0", id: 11, method: "ping" },
       ]),
-      {}
+      AUTH_ENV
     );
     assert.equal(mixed.status, 200);
     const body = await mixed.json();
@@ -45,7 +45,7 @@ test("mixed batch returns only non-notification responses and rejects empty batc
     assert.equal(body[0].error.code, -32600);
     assert.deepEqual(body[1], { jsonrpc: "2.0", id: 11, result: {} });
 
-    const empty = await worker.fetch(request("/mcp", []), {});
+    const empty = await worker.fetch(request("/mcp", []), AUTH_ENV);
     const emptyBody = await empty.json();
     assert.equal(emptyBody.error.code, -32600);
     assert.equal(emptyBody.id, null);
@@ -61,7 +61,7 @@ test("invalid JSON-RPC envelopes and bad id types return -32600 with id null and
     return new Response("{}", { status: 200 });
   });
   try {
-    const validIdInvalid = await worker.fetch(request("/mcp", { id: 5, method: "ping" }), {});
+    const validIdInvalid = await worker.fetch(request("/mcp", { id: 5, method: "ping" }), AUTH_ENV);
     const validIdBody = await validIdInvalid.json();
     assert.equal(validIdBody.error.code, -32600);
     assert.equal(validIdBody.id, 5);
@@ -84,7 +84,7 @@ test("invalid JSON-RPC envelopes and bad id types return -32600 with id null and
       }
     }
     for (const envelope of badEnvelopes) {
-      const res = await worker.fetch(request("/mcp", envelope), {});
+      const res = await worker.fetch(request("/mcp", envelope), AUTH_ENV);
       const body = await res.json();
       assert.equal(body.error.code, -32600, JSON.stringify(envelope));
       assert.equal(body.id, null, JSON.stringify(envelope));
@@ -99,10 +99,10 @@ test("valid ids echo on ping and malformed envelope with valid id echoes id", as
   const restore = mockFetch(pagesJson({}));
   try {
     for (const goodId of ["req-1", 42, null]) {
-      const res = await worker.fetch(request("/mcp", { jsonrpc: "2.0", id: goodId, method: "ping" }), {});
+      const res = await worker.fetch(request("/mcp", { jsonrpc: "2.0", id: goodId, method: "ping" }), AUTH_ENV);
       assert.deepEqual(await res.json(), { jsonrpc: "2.0", id: goodId, result: {} });
     }
-    const malformed = await worker.fetch(request("/mcp", { jsonrpc: "1.0", id: "keep-me", method: "ping" }), {});
+    const malformed = await worker.fetch(request("/mcp", { jsonrpc: "1.0", id: "keep-me", method: "ping" }), AUTH_ENV);
     const body = await malformed.json();
     assert.equal(body.error.code, -32600);
     assert.equal(body.id, "keep-me");
@@ -114,7 +114,7 @@ test("valid ids echo on ping and malformed envelope with valid id echoes id", as
 test("parse error returns -32700 with HTTP 400", async () => {
   const restore = mockFetch(pagesJson({}));
   try {
-    const res = await worker.fetch(request("/mcp", "{not json"), {});
+    const res = await worker.fetch(request("/mcp", "{not json"), AUTH_ENV);
     assert.equal(res.status, 400);
     assert.equal((await res.json()).error.code, -32700);
   } finally {
@@ -125,7 +125,7 @@ test("parse error returns -32700 with HTTP 400", async () => {
 test("initialize returns protocol version and server info", async () => {
   const restore = mockFetch(pagesJson({}));
   try {
-    const res = await worker.fetch(request("/mcp", { jsonrpc: "2.0", id: "init-1", method: "initialize", params: {} }), {});
+    const res = await worker.fetch(request("/mcp", { jsonrpc: "2.0", id: "init-1", method: "initialize", params: {} }), AUTH_ENV);
     const body = await res.json();
     assert.equal(body.id, "init-1");
     assert.equal(body.result.protocolVersion, "2024-11-05");
@@ -151,7 +151,7 @@ test("invalid tools/call params and unknown tools return -32602", async () => {
     for (const [idx, params] of cases.entries()) {
       const msg = { jsonrpc: "2.0", id: idx + 1, method: "tools/call" };
       if (params !== undefined) msg.params = params;
-      const body = await (await worker.fetch(request("/mcp", msg), {})).json();
+      const body = await (await worker.fetch(request("/mcp", msg), AUTH_ENV)).json();
       assert.equal(body.error.code, -32602, JSON.stringify(params));
     }
   } finally {
@@ -164,7 +164,7 @@ test("Pages failure in tools/call is a tool execution error", async () => {
   try {
     const res = await worker.fetch(
       request("/mcp", { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "reiki_status", arguments: {} } }),
-      {}
+      AUTH_ENV
     );
     const body = await res.json();
     assert.equal(body.error, undefined);
@@ -181,8 +181,17 @@ test("AUTH_TOKEN enforces Bearer auth on POST /mcp while keeping GET/live/health
     const env = { AUTH_TOKEN: "test-secret" };
     const payload = { jsonrpc: "2.0", id: 1, method: "tools/list" };
 
+    // Raw Requests: helpers.request() now sends a valid Bearer by default, so
+    // the missing-header case must be built without it to stay missing.
     for (const headers of [{}, { Authorization: "Bearer wrong-token" }, { Authorization: "test-secret" }]) {
-      const res = await worker.fetch(request("/mcp", payload, "POST", headers), env);
+      const res = await worker.fetch(
+        new Request("http://localhost/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: JSON.stringify(payload),
+        }),
+        env
+      );
       assert.equal(res.status, 401, JSON.stringify(headers));
       assert.equal((await res.json()).error.code, -32001);
     }
@@ -204,6 +213,42 @@ test("AUTH_TOKEN enforces Bearer auth on POST /mcp while keeping GET/live/health
 
     for (const path of ["/live", "/mcp", "/health"]) {
       const res = await worker.fetch(new Request(`http://localhost${path}`), env);
+      assert.equal(res.status, 200, path);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("POST /mcp fails closed with no OAUTH_KV and no AUTH_TOKEN (SPEC §3.3)", async () => {
+  const restore = mockFetch(pagesJson({}));
+  try {
+    const payload = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+    // No OAUTH_KV binding and no AUTH_TOKEN secret: oauthFetch falls back to
+    // the legacy handler, which must refuse instead of serving tools/list.
+    // Raw Requests (not helpers.request) so no Authorization header sneaks in;
+    // an empty-string token counts as unset configuration, not as a secret.
+    for (const [env, headers] of [
+      [{}, {}],
+      [{}, { Authorization: "Bearer anything" }],
+      [{ AUTH_TOKEN: "" }, {}],
+    ]) {
+      const res = await worker.fetch(
+        new Request("http://localhost/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: JSON.stringify(payload),
+        }),
+        env
+      );
+      assert.equal(res.status, 503, JSON.stringify({ env, headers }));
+      const body = await res.json();
+      assert.equal(body.result, undefined);
+      assert.equal(body.error.code, -32001);
+    }
+    // The public surfaces stay open on the same tokenless env.
+    for (const path of ["/live", "/mcp"]) {
+      const res = await worker.fetch(new Request(`http://localhost${path}`), {});
       assert.equal(res.status, 200, path);
     }
   } finally {
@@ -260,7 +305,7 @@ test("health returns 200 when healthy and 503 on failure states", async () => {
 test("tools/list exposes complete input schemas for all 7 tools", async () => {
   const restore = mockFetch(pagesJson({}));
   try {
-    const res = await worker.fetch(request("/mcp", { jsonrpc: "2.0", id: "tl-1", method: "tools/list" }), {});
+    const res = await worker.fetch(request("/mcp", { jsonrpc: "2.0", id: "tl-1", method: "tools/list" }), AUTH_ENV);
     assert.equal(res.status, 200);
     const body = await res.json();
     const tools = body.result?.tools || [];
