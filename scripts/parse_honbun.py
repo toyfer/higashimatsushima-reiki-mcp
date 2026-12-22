@@ -20,18 +20,40 @@ PRIMARY_RE = re.compile(r'<div id="primary".*?<!-- /本文 -->', re.S)
 # each verbatim and concatenated in document order -- never the whole
 # page. The primary region is exactly the PRIMARY_RE span that
 # extract_structured_lines already scopes parsing to. The secondary
-# region starts at the first div after the primary region whose id or
-# class identifies it as "secondary" (the amendment names
-# <div class="secondary">; this repo's page fixtures model the same
-# region as <div id="secondary">, so either identity marks it) and ends
-# where the next landmark after it, the tab-area, begins: on the measured
-# page anatomy (DESIGN-d1-amendment.md) the tab-area TOC tab is the first
-# element after the secondary div, so its opening tag is the deterministic
-# end boundary and everything from there on (TOC, 書誌情報, duplicate
-# renderings, template chrome) stays out of the stored layer.
+# region is a div after the primary region whose id or class identifies
+# it as "secondary" (the amendment names <div class="secondary">; this
+# repo's page fixtures model the same region as <div id="secondary">,
+# so either identity marks it) AND which validates as the measured
+# secondary: its own extent (open tag to its own matching close, found
+# by a div-depth scan) must contain the title heading every law page
+# carries, <h2 class="heading-lv2A">. Non-validating candidates (e.g. a
+# navigation div that happens to carry the token) are skipped, never
+# stored, so excluded regions between a spurious candidate and the real
+# secondary (TOC etc.) cannot be pulled into the layer. Exactly one
+# validating candidate must exist: zero is ``secondary_unrecognized``
+# (or ``secondary_missing`` when no candidate div exists at all) and two
+# or more is ``secondary_ambiguous``. The region ends at the candidate
+# div's own close -- not at a tab-area landmark, which may nest inside
+# the secondary -- and unbalanced markup is ``secondary_unbalanced``.
+# Attribute matching is anchored to a real id/class attribute name, so
+# ``data-class="secondary"`` does not match. The failure-reason
+# vocabulary is BODY_LAYER_EXTRACTION_REASONS below; extraction is
+# fail-closed: exact primary+secondary, or a named failure, nothing in
+# between.
 _SECONDARY_DIV_RE = re.compile(r"<div\b[^>]*>", re.I)
-_ANY_TAG_RE = re.compile(r"<[A-Za-z][^>]*>")
-_ID_CLASS_ATTR_RE = re.compile(r'(?:id|class)\s*=\s*"([^"]*)"', re.I)
+_DIV_TAG_RE = re.compile(r"<div\b[^>]*>|</div\s*>", re.I)
+_H2_TAG_RE = re.compile(r"<h2\b[^>]*>", re.I)
+# Attribute-name boundary: the character before id/class must not be a
+# name character or '-', so data-class=/data-id=/xclass= cannot match.
+_ID_CLASS_ATTR_RE = re.compile(r'(?<![\w-])(?:id|class)\s*=\s*"([^"]*)"', re.I)
+
+BODY_LAYER_EXTRACTION_REASONS = (
+    "primary_missing",
+    "secondary_missing",
+    "secondary_unrecognized",
+    "secondary_ambiguous",
+    "secondary_unbalanced",
+)
 
 
 class BodyLayerExtractionError(ValueError):
@@ -48,31 +70,71 @@ def _tag_marks(tag_text: str, token: str) -> bool:
     return any(token in match.group(1).split() for match in _ID_CLASS_ATTR_RE.finditer(tag_text))
 
 
+def _div_region_end(html: str, start: int) -> int | None:
+    """End offset (just past the close) of the div opening at ``start``.
+
+    Div-depth scan from the candidate's own open tag: nested div opens
+    (including a nested tab-area) increment the depth and only the
+    candidate's own matching close ends the region. Returns None when
+    the markup is unbalanced (no matching close before end of page).
+    """
+    depth = 0
+    for match in _DIV_TAG_RE.finditer(html, start):
+        text = match.group(0)
+        if text.lower().startswith("</"):
+            depth -= 1
+            if depth == 0:
+                return match.end()
+        elif text.rstrip().endswith("/>"):
+            if depth == 0:
+                return match.end()
+        else:
+            depth += 1
+    return None
+
+
+def _contains_title_heading(region: str) -> bool:
+    """True when ``region`` carries an <h2> marked heading-lv2A."""
+    return any(_tag_marks(tag.group(0), "heading-lv2A") for tag in _H2_TAG_RE.finditer(region))
+
+
 def extract_body_layer(html: str) -> str:
     """Return the stored body layer: primary region + secondary region.
 
     Both regions are verbatim slices of the fetched page, concatenated in
-    document order. Raises BodyLayerExtractionError (``primary_missing``,
-    ``secondary_missing`` or ``secondary_end_missing`` when the tab-area
-    end landmark is absent) -- there is no whole-page fallback.
+    document order. Raises BodyLayerExtractionError with a reason from
+    BODY_LAYER_EXTRACTION_REASONS -- there is no whole-page fallback and
+    no guessed secondary end.
     """
     primary = PRIMARY_RE.search(html)
     if primary is None:
         raise BodyLayerExtractionError("primary_missing")
-    secondary_start = None
-    for tag in _SECONDARY_DIV_RE.finditer(html, primary.end()):
-        if _tag_marks(tag.group(0), "secondary"):
-            secondary_start = tag.start()
-            break
-    if secondary_start is None:
+    candidates = [
+        tag
+        for tag in _SECONDARY_DIV_RE.finditer(html, primary.end())
+        if _tag_marks(tag.group(0), "secondary")
+    ]
+    if not candidates:
         raise BodyLayerExtractionError("secondary_missing")
-    secondary_end = None
-    for tag in _ANY_TAG_RE.finditer(html, secondary_start):
-        if _tag_marks(tag.group(0), "tab-area"):
-            secondary_end = tag.start()
-            break
-    if secondary_end is None:
-        raise BodyLayerExtractionError("secondary_end_missing")
+    validating: list[tuple[int, int]] = []
+    for tag in candidates:
+        end = _div_region_end(html, tag.start())
+        if end is None:
+            # Unbalanced candidate: its extent cannot be delimited. If
+            # the rest of the page from here carries the title heading
+            # this candidate may be the (malformed) measured secondary,
+            # so fail closed as unbalanced rather than skipping it;
+            # otherwise it is simply a non-validating candidate.
+            if _contains_title_heading(html[tag.start() :]):
+                raise BodyLayerExtractionError("secondary_unbalanced")
+            continue
+        if _contains_title_heading(html[tag.start() : end]):
+            validating.append((tag.start(), end))
+    if not validating:
+        raise BodyLayerExtractionError("secondary_unrecognized")
+    if len(validating) > 1:
+        raise BodyLayerExtractionError("secondary_ambiguous")
+    secondary_start, secondary_end = validating[0]
     return primary.group(0) + html[secondary_start:secondary_end]
 
 

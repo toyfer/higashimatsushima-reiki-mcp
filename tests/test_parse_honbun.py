@@ -988,8 +988,76 @@ class BodyLayerExtractionTest(unittest.TestCase):
             extract_body_layer(page)
         self.assertEqual(caught.exception.reason, "secondary_missing")
 
-    def test_fails_when_tab_area_end_landmark_is_missing(self) -> None:
+    def test_succeeds_without_tab_area_landmark_after_secondary(self) -> None:
+        # The secondary region now ends at its own close, so the tab-area
+        # landmark after it is no longer required (H1).
         page = REAL_PAGE.replace('<div class="tab-area">', '<div class="not-tab-area">')
+        self.assertEqual(extract_body_layer(page), REAL_PRIMARY + REAL_SECONDARY)
+
+    def test_nested_tab_area_inside_secondary_does_not_truncate_it(self) -> None:
+        nested_secondary = REAL_SECONDARY.replace(
+            '<p class="datenumber-area',
+            '<div class="tab-area"><p>inner-tab-marker</p></div><p class="datenumber-area',
+        )
+        page = REAL_PAGE.replace(REAL_SECONDARY, nested_secondary)
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + nested_secondary)
+        self.assertIn("inner-tab-marker", layer)
+        self.assertIn("datenumber-area", layer)
+        self.assertNotIn("toc-marker", layer)
+
+    def test_spurious_earlier_secondary_without_heading_is_skipped(self) -> None:
+        page = REAL_PAGE.replace(
+            REAL_SECONDARY,
+            '<div class="secondary">site-nav-marker</div>' + REAL_SECONDARY,
+        )
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + REAL_SECONDARY)
+        self.assertNotIn("site-nav-marker", layer)
+
+    def test_toc_after_spurious_secondary_is_not_pulled_into_layer(self) -> None:
+        page = REAL_PAGE.replace(
+            REAL_SECONDARY,
+            '<div class="secondary">banner-nav-marker</div>'
+            '<div class="toc"><p>toc-after-spurious-marker</p></div>' + REAL_SECONDARY,
+        )
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + REAL_SECONDARY)
+        self.assertNotIn("banner-nav-marker", layer)
+        self.assertNotIn("toc-after-spurious-marker", layer)
+
+    def test_data_class_attribute_does_not_match_secondary(self) -> None:
+        only_data_class = REAL_PAGE.replace('<div class="secondary">', '<div data-class="secondary">')
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(only_data_class)
+        self.assertEqual(caught.exception.reason, "secondary_missing")
+
+        spurious_data_class = REAL_PAGE.replace(
+            REAL_SECONDARY,
+            '<div data-class="secondary">dc-nav-marker</div>' + REAL_SECONDARY,
+        )
+        layer = extract_body_layer(spurious_data_class)
+        self.assertEqual(layer, REAL_PRIMARY + REAL_SECONDARY)
+        self.assertNotIn("dc-nav-marker", layer)
+
+    def test_two_validating_secondaries_fail_as_ambiguous(self) -> None:
+        page = REAL_PAGE.replace(REAL_SECONDARY, REAL_SECONDARY + REAL_SECONDARY)
         with self.assertRaises(BodyLayerExtractionError) as caught:
             extract_body_layer(page)
-        self.assertEqual(caught.exception.reason, "secondary_end_missing")
+        self.assertEqual(caught.exception.reason, "secondary_ambiguous")
+
+    def test_unbalanced_secondary_fails_closed(self) -> None:
+        page = REAL_PAGE.replace(
+            REAL_SECONDARY,
+            '<div class="secondary"><div class="heading-area">'
+            '<h2 class="heading-lv2A">東松島市テスト条例</h2></div>',
+        )
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_unbalanced")
+
+    def test_secondary_without_title_heading_is_unrecognized(self) -> None:
+        page = REAL_PAGE.replace(REAL_SECONDARY, '<div class="secondary">site-nav-marker</div>')
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_unrecognized")
