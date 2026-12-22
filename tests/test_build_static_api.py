@@ -143,6 +143,37 @@ class ValidateBuiltApiTest(unittest.TestCase):
             law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
             self.assertIn("bad_appendix_table_rows:r122RG00000002", validate_built_api(api_root, index, "v1"))
 
+    def test_appendix_style_resource_index_must_stay_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            api_root = Path(tmp) / "api"
+            index = [write_law(api_root, "r122RG00000002", "v1")]
+            law_path = api_root / "laws" / "r122RG00000002.json"
+            law = json.loads(law_path.read_text(encoding="utf-8"))
+            law["appendix_styles"] = ["様式第1号(第5条関係)", "様式第2号(第5条関係)"]
+            law["resources"] = [
+                {"label": "様式第1号(第5条関係)", "href": "word/a.rtf"},
+                {"label": "様式第2号(第5条関係)", "href": "word/b.rtf"},
+            ]
+            law["appendix_style_resource_index"] = [0, None]
+            law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(validate_built_api(api_root, index, "v1"), [])
+            # The appendix-table map check is deliberately separate (#128):
+            # a broken table map alone must not be flagged here.
+            law["appendix_table_resource_index"] = [99]
+            law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+            self.assertNotIn(
+                "bad_appendix_style_resource_index:r122RG00000002",
+                validate_built_api(api_root, index, "v1"),
+            )
+            for bad in ([0], [0, 2], [0, -1], [0, True], [0, "1"], "0,1"):
+                with self.subTest(bad=bad):
+                    law["appendix_style_resource_index"] = bad
+                    law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+                    self.assertIn(
+                        "bad_appendix_style_resource_index:r122RG00000002",
+                        validate_built_api(api_root, index, "v1"),
+                    )
+
     def test_missing_law_file_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             api_root = Path(tmp) / "api"

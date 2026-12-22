@@ -149,6 +149,25 @@ def _resource_at(law: dict[str, Any], position: int, label: str = "") -> dict[st
     return None
 
 
+def _style_resource_at(law: dict[str, Any], position: int) -> dict[str, Any] | None:
+    """Resolve the downloadable file that belongs to one 様式.
+
+    ``appendix_style_resource_index`` (built by the parser, issue #128) is
+    the only authority here: unlike appendix tables there is no label or
+    positional fallback, so a law without the mapping gets no resource.
+    """
+    resources = law.get("resources") or []
+    if not isinstance(resources, list):
+        return None
+    mapping = law.get("appendix_style_resource_index")
+    if isinstance(mapping, list) and 0 <= position < len(mapping):
+        index = mapping[position]
+        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(resources):
+            item = resources[index]
+            return item if isinstance(item, dict) else None
+    return None
+
+
 def chunk_law(law: dict[str, Any]) -> list[dict[str, Any]]:
     law_id = str(law.get("id") or "")
     title = str(law.get("title") or "")
@@ -238,6 +257,29 @@ def chunk_law(law: dict[str, Any]) -> list[dict[str, Any]]:
             "",
             body_text,
             "appendix_table",
+            content_status,
+            attached_resource,
+            unit_index=position + 1,
+        )
+    for position, style in enumerate(law.get("appendix_styles") or []):
+        raw_body = str(style)
+        lines = raw_body.splitlines()
+        first_line = lines[0].strip() if lines else ""
+        label = first_line[:40] or f"様式{position + 1}"
+        resource = _style_resource_at(law, position)
+        # Same rule as appendix tables above: a heading-only style whose
+        # body is a downloadable RTF/PNG is external_resource_only, and the
+        # resource is attached only in that case (issue #128).
+        external_only = resource is not None and "\n" not in raw_body.strip()
+        content_status = "external_resource_only" if external_only else "complete"
+        attached_resource = resource if external_only else None
+        collapsed_lines = [_collapse(line) for line in lines if _collapse(line)]
+        body_text = " ".join(collapsed_lines) if collapsed_lines else raw_body
+        add(
+            label,
+            "",
+            body_text,
+            "appendix_style",
             content_status,
             attached_resource,
             unit_index=position + 1,

@@ -8,8 +8,10 @@ from parse_honbun import (
     STYLE_SECTION_RE,
     appendix_table_key,
     build_resource_map,
+    build_style_resource_map,
     is_amendment_note,
     parse_honbun,
+    style_key,
 )
 
 FIXTURE = """
@@ -751,3 +753,137 @@ class StructureBoundaryAndTableContextTest(unittest.TestCase):
         law = parse_honbun(html, law_id="r122RG00009997", source_url="https://example.test/9997.html")
         self.assertEqual(len(law["appendix_tables"]), 2)
         self.assertEqual(law["appendix_table_resource_index"], [None, 0])
+
+
+class StyleKeyAndResourceMapTest(unittest.TestCase):
+    """Issue #128: style_key mirrors Worker styleKey/parseArticleNumberPart."""
+
+    def test_style_key_ascii_and_kanji_numbers(self) -> None:
+        for text, expected in (
+            ("様式第1号(第5条関係)", "1"),
+            ("様式1号", "1"),
+            ("様式第12号", "12"),
+            ("様式第一号", "1"),
+            ("様式第十二号", "12"),
+            ("様式第十一号", "11"),
+            ("様式第二十三号", "23"),
+            ("様式第百二十三号", "123"),
+            ("様式第千二百三十四号", "1234"),
+            ("様式第一二三号", "123"),  # digit-by-digit kanji reading
+            ("様式第１２号", "12"),  # full-width digits, via NFKC
+        ):
+            self.assertEqual(style_key(text), expected, text)
+
+    def test_style_key_branch_numbers(self) -> None:
+        for text, expected in (
+            ("様式第1号の2(第3条関係)", "1-2"),
+            ("様式第1号ノ2の3", "1-2-3"),
+            ("様式第1号-2", "1-2"),
+            ("様式第五号の1の2", "5-1-2"),
+        ):
+            self.assertEqual(style_key(text), expected, text)
+
+    def test_style_key_rejects_zero_and_non_styles(self) -> None:
+        for text in ("様式第0号", "様式第〇号", "様式第1号の0", "様式第1千号", "様式(第5条関係)", "別表第1", "", None):
+            self.assertIsNone(style_key(text), text)
+
+    def test_key_queue_claims_each_resource_once(self) -> None:
+        # fixtures/law_with_styles_edge.json shape: kanji 1, branch 1-2, a
+        # second key-1 style, and a multiline style with no resource.
+        styles = [
+            "様式第一号(第3条関係)",
+            "様式第1号の2(第3条関係)",
+            "様式第1号(第4条関係)",
+            "様式第3号(第5条関係)\n備考 申請書はA4判の用紙を用いること。",
+        ]
+        resources = [
+            {"label": "様式第一号(第3条関係)", "kind": "form", "href": "word/r122FG00020001.rtf"},
+            {"label": "様式第1号の2(第3条関係)", "kind": "form", "href": "word/r122FG00020002.rtf"},
+            {"label": "様式第1号(第4条関係)", "href": "word/r122FG00020003.rtf"},  # no kind
+        ]
+        self.assertEqual(build_style_resource_map(styles, resources), [0, 1, 2, None])
+        # Three styles sharing one form resource cannot reuse it.
+        self.assertEqual(
+            build_style_resource_map(
+                ["様式第1号", "様式第1号(別紙)", "様式第一号"],
+                [{"label": "様式第1号(第1条関係)", "kind": "form"}],
+            ),
+            [0, None, None],
+        )
+
+    def test_prefix_unique_match_and_multiple_match_blocks_position(self) -> None:
+        # Labels below carry no 号, so they never key-match; a truncated
+        # label is a prefix of the style's first line.
+        self.assertEqual(
+            build_style_resource_map(
+                ["様式第12号(第1条関係)"],
+                [{"label": "様式第1", "kind": "form"}],
+            ),
+            [0],
+        )
+        # Two prefix matches are a terminal null even though the counts
+        # agree (position would otherwise have claimed index 0); the next
+        # style, which prefix-matches nothing, still gets its position.
+        self.assertEqual(
+            build_style_resource_map(
+                ["様式第12号(第1条関係)", "様式第99号(第1条関係)"],
+                [
+                    {"label": "様式第1", "kind": "form"},
+                    {"label": "様式第12", "kind": "form"},
+                ],
+            ),
+            [None, 1],
+        )
+
+    def test_position_stage_only_when_counts_match_and_unclaimed(self) -> None:
+        unnumbered = ["様式(第1条関係)", "様式(第2条関係)"]
+        forms = [
+            {"label": "様式(第1条関係)", "kind": "form"},
+            {"label": "様式(第2条関係)", "kind": "form"},
+        ]
+        self.assertEqual(build_style_resource_map(unnumbered, forms), [0, 1])
+        self.assertEqual(build_style_resource_map(unnumbered, forms[:1]), [None, None])
+        # An unnumbered style at position 0 must not steal, by position, the
+        # resource the key stage already claimed for a later numbered style.
+        self.assertEqual(
+            build_style_resource_map(
+                ["様式(第5条関係)", "様式第1号(第5条関係)"],
+                [
+                    {"label": "様式第1号(第5条関係)", "kind": "form"},
+                    {"label": "様式(第5条関係)", "kind": "form"},
+                ],
+            ),
+            [None, 0],
+        )
+
+    def test_population_keeps_resources_order_and_original_index(self) -> None:
+        self.assertEqual(
+            build_style_resource_map(
+                ["様式第2号", "様式第1号"],
+                [
+                    {"label": "別表第1", "kind": "appendix"},
+                    {"label": "様式第1号", "kind": "form"},
+                    {"label": "様式第2号", "kind": "form"},
+                ],
+            ),
+            [2, 1],
+        )
+        # kind が無いリソースは label が様式として解釈できる場合のみ母集団に入る。
+        self.assertEqual(
+            build_style_resource_map(["様式第1号"], [{"label": "様式第1号(第4条関係)"}]),
+            [0],
+        )
+        self.assertEqual(
+            build_style_resource_map(["様式第1号"], [{"label": "様式第1号", "kind": "appendix"}]),
+            [None],
+        )
+        self.assertEqual(build_style_resource_map([], [{"label": "様式第1号", "kind": "form"}]), [])
+
+    def test_parse_honbun_emits_style_resource_index(self) -> None:
+        law = parse_honbun(
+            AmendmentAndStyleTest.HTML_MIXED,
+            law_id="r122RG00001013",
+            source_url="https://example.test/1013.html",
+        )
+        self.assertTrue(law["appendix_styles"][0].startswith("様式第1号"))
+        self.assertEqual(law["appendix_style_resource_index"], [0])

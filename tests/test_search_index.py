@@ -24,6 +24,8 @@ def law(**kw):
         "source_url": "https://example.invalid/1.html",
         "articles": [],
         "appendix_tables": [],
+        "appendix_styles": [],
+        "appendix_style_resource_index": [],
         "supplements": [],
         "preamble": [],
         "body_text": "",
@@ -335,3 +337,116 @@ class AppendixUnitIndexAndOverflowHeadingTest(unittest.TestCase):
         self.assertEqual(rows[0]["label"], long_heading[:40])
         self.assertIn("詳細区分表", rows[0]["text"])
         self.assertTrue(any("詳細" in f["terms"] for f in built["postings"].values()))
+
+
+def style_law():
+    # fixtures/law_with_styles.json (r122RG00001973), trimmed to what
+    # chunk_law reads, with the parser map [0, 1] injected (issue #128).
+    return law(
+        id="r122RG00001973",
+        title="東松島市出身学生等生活支援給付金交付規則",
+        source_url="https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00001973.html",
+        articles=[
+            {"label": "第1条", "heading": "(趣旨)", "text": "第1条 この規則は、給付金の交付に関し必要な事項を定める。", "paragraphs": []},
+            {
+                "label": "第5条",
+                "heading": "(支給の申請)",
+                "text": "第5条 給付金の支給を受けようとする者は、在籍証明書(様式第2号)その他市長が必要と認める書類を添えて申請しなければならない。",
+                "paragraphs": [],
+            },
+        ],
+        supplements=["附則\nこの規則は、公布の日から施行する。"],
+        appendix_styles=["様式第1号(第5条関係)", "様式第2号(第5条関係)"],
+        appendix_style_resource_index=[0, 1],
+        resources=[
+            {"label": "様式第1号(第5条関係)", "kind": "form", "href": "word/r122FG00016775.rtf", "image_url": "word/r122FG00016775s.png"},
+            {"label": "様式第2号(第5条関係)", "kind": "form", "href": "word/r122FG00016776.rtf", "image_url": "word/r122FG00016776s.png"},
+        ],
+    )
+
+
+def style_edge_law():
+    # fixtures/law_with_styles_edge.json: kanji/branch/duplicate-key styles
+    # plus a multiline style, with the parser map [0, 1, 2, None] injected.
+    return law(
+        id="r122RG00002001",
+        title="様式検索エッジ検証規則",
+        source_url="https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00002001.html",
+        articles=[
+            {"label": "第3条", "heading": "(申請様式)", "text": "第3条 申請は、様式第一号及び様式第1号の2によるものとする。", "paragraphs": []},
+            {"label": "第5条", "heading": "(備考)", "text": "第5条 前条の様式に関する備考は、様式第3号の定めるところによる。", "paragraphs": []},
+        ],
+        supplements=["附則\nこの規則は、公布の日から施行する。"],
+        appendix_styles=[
+            "様式第一号(第3条関係)",
+            "様式第1号の2(第3条関係)",
+            "様式第1号(第4条関係)",
+            "様式第3号(第5条関係)\n備考 申請書はA4判の用紙を用いること。",
+        ],
+        appendix_style_resource_index=[0, 1, 2, None],
+        resources=[
+            {"label": "様式第一号(第3条関係)", "kind": "form", "href": "word/r122FG00020001.rtf", "image_url": "word/r122FG00020001s.png"},
+            {"label": "様式第1号の2(第3条関係)", "kind": "form", "href": "word/r122FG00020002.rtf", "image_url": "word/r122FG00020002s.png"},
+            {"label": "様式第1号(第4条関係)", "href": "word/r122FG00020003.rtf", "image_url": "word/r122FG00020003s.png"},
+        ],
+    )
+
+
+class AppendixStyleChunkTest(unittest.TestCase):
+    def test_styles_become_chunks_with_resource(self):
+        chunks = chunk_law(style_law())
+        styles = [c for c in chunks if c["kind"] == "appendix_style"]
+        self.assertEqual([c["label"] for c in styles], ["様式第1号(第5条関係)", "様式第2号(第5条関係)"])
+        self.assertEqual([c["unit_index"] for c in styles], [1, 2])
+        self.assertTrue(all(c["content_status"] == "external_resource_only" for c in styles))
+        self.assertEqual(
+            [c["resource"]["href"] for c in styles],
+            ["word/r122FG00016775.rtf", "word/r122FG00016776.rtf"],
+        )
+        # Adding style chunks must not change any existing kind's chunks.
+        without = style_law()
+        without["appendix_styles"] = []
+        without["appendix_style_resource_index"] = []
+        self.assertEqual([c for c in chunks if c["kind"] != "appendix_style"], chunk_law(without))
+
+    def test_style_chunks_carry_unit_index_and_resource_in_shards(self):
+        built = build_search_index([style_law()]).build(data_version="v1", generated_at_utc="t")
+        rows = [row for cf in built["chunks"].values() for row in cf["chunks"]]
+        styles = [row for row in rows if row["kind"] == "appendix_style"]
+        self.assertEqual(len(styles), 2)
+        self.assertEqual([row["unit_index"] for row in styles], [1, 2])
+        self.assertEqual(built["manifest"]["external_resource_chunks"], 2)
+        second = styles[1]
+        self.assertEqual(second["resource"]["href"], "word/r122FG00016776.rtf")
+        hits = next((f["terms"]["様式"] for f in built["postings"].values() if "様式" in f["terms"]), [])
+        self.assertIn(second["i"], [index for index, _score in hits])
+
+    def test_style_edge_cases_and_multiline_drops_resource(self):
+        chunks = chunk_law(style_edge_law())
+        styles = [c for c in chunks if c["kind"] == "appendix_style"]
+        got = [
+            (
+                c["label"],
+                c["unit_index"],
+                c["content_status"],
+                c["resource"]["href"] if "resource" in c else None,
+            )
+            for c in styles
+        ]
+        self.assertEqual(
+            got,
+            [
+                ("様式第一号(第3条関係)", 1, "external_resource_only", "word/r122FG00020001.rtf"),
+                ("様式第1号の2(第3条関係)", 2, "external_resource_only", "word/r122FG00020002.rtf"),
+                ("様式第1号(第4条関係)", 3, "external_resource_only", "word/r122FG00020003.rtf"),
+                ("様式第3号(第5条関係)", 4, "complete", None),
+            ],
+        )
+        self.assertIn("備考 申請書はA4判の用紙を用いること。", styles[3]["text"])
+
+    def test_no_mapping_means_chunk_without_resource(self):
+        source = style_law()
+        del source["appendix_style_resource_index"]
+        styles = [c for c in chunk_law(source) if c["kind"] == "appendix_style"]
+        self.assertEqual(len(styles), 2)
+        self.assertTrue(all(c["content_status"] == "complete" and "resource" not in c for c in styles))

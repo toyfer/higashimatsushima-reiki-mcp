@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -468,6 +469,149 @@ def build_resource_map(appendix_tables: list[str], resources: list[dict[str, Any
     return mapping
 
 
+_KANJI_DIGITS = {"〇": 0, "零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_KANJI_UNITS = {"十": 10, "百": 100, "千": 1000}
+_STYLE_KEY_RE = re.compile(r"^様式(?:第)?([0-9一二三四五六七八九十百千〇零]+)号((?:(?:の|ノ|-)[0-9一二三四五六七八九十百千〇零]+)*)")
+
+
+def _compact_for_style_key(value: Any) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")))
+
+
+def _parse_number_part(value: Any) -> int | None:
+    """Port of Worker ``parseArticleNumberPart()`` (worker/src/index.js:558-588)."""
+    compact = _compact_for_style_key(value)
+    if not compact:
+        return None
+    if re.fullmatch(r"[0-9]+", compact):
+        digits = compact.lstrip("0")
+        if not digits or len(digits) > 16:
+            return None
+        number = int(digits)
+        return number if 0 < number <= 9007199254740991 else None
+    if re.fullmatch(r"[0-9一二三四五六七八九十百千〇零]+", compact) and re.search(
+        r"[一二三四五六七八九十百千〇零]", compact
+    ):
+        if re.fullmatch(r"[〇零一二三四五六七八九]+", compact):
+            number = 0
+            for char in compact:
+                number = number * 10 + _KANJI_DIGITS[char]
+            return number if number > 0 else None
+        total = 0
+        current = 0
+        for char in compact:
+            if char in _KANJI_DIGITS:
+                current = _KANJI_DIGITS[char]
+            elif char in _KANJI_UNITS:
+                total += (current or 1) * _KANJI_UNITS[char]
+                current = 0
+            else:
+                return None
+        total += current
+        return total if total > 0 else None
+    return None
+
+
+def style_key(text: Any) -> str | None:
+    """Identify a 様式 heading as ``main-branch`` (Worker ``styleKey()``).
+
+    Returns ``None`` when the heading does not parse as a numbered 様式
+    (including number 0), so such headings only ever match positionally.
+    """
+    compact = _compact_for_style_key(text)
+    match = _STYLE_KEY_RE.match(compact)
+    if not match:
+        return None
+    main = _parse_number_part(match.group(1))
+    if main is None:
+        return None
+    parts: list[int] = []
+    for part in re.split(r"[のノ-]", match.group(2) or ""):
+        if not part:
+            continue
+        number = _parse_number_part(part)
+        if number is None:
+            return None
+        parts.append(number)
+    return "-".join(str(number) for number in [main, *parts])
+
+
+def build_style_resource_map(
+    appendix_styles: list[str], resources: list[dict[str, Any]]
+) -> list[int | None]:
+    """Map each 様式 heading to the form resource that belongs to it.
+
+    Authoritative counterpart of Worker ``styleResource()``
+    (worker/src/index.js:653-685), with claim-once semantics: each form
+    resource is assigned to at most one 様式. Stages run over all styles in
+    order -- numbered-key queue, then prefix (a multiple prefix match is a
+    terminal null, never falling through to position), then position only
+    when the form-resource and style counts agree. Anything left stays null.
+    The result stays parallel to ``appendix_styles`` and indexes into
+    ``resources``.
+    """
+    styles = list(appendix_styles or [])
+    all_resources = list(resources or [])
+    # Population, in resources order, keeping the original index. A resource
+    # without a kind counts as a form only when its label parses as a 様式.
+    form_resources: list[tuple[int, dict[str, Any]]] = []
+    for index, resource in enumerate(all_resources):
+        if not isinstance(resource, dict):
+            continue
+        if resource.get("kind") == "form" or (
+            not resource.get("kind") and style_key(resource.get("label"))
+        ):
+            form_resources.append((index, resource))
+    label_keys = {index: style_key(resource.get("label")) for index, resource in form_resources}
+
+    result: list[int | None] = [None] * len(styles)
+    claimed: set[int] = set()
+    first_lines = [str(style or "").split("\n")[0].strip() for style in styles]
+    wanted_keys = [style_key(first_line) for first_line in first_lines]
+
+    # Key stage: unclaimed same-key form resources, in resources order.
+    for position, wanted in enumerate(wanted_keys):
+        if not wanted:
+            continue
+        for index, _resource in form_resources:
+            if index not in claimed and label_keys[index] == wanted:
+                claimed.add(index)
+                result[position] = index
+                break
+
+    # Prefix stage: only for styles the key stage missed, with a wanted key.
+    prefix_blocked: set[int] = set()
+    for position, wanted in enumerate(wanted_keys):
+        if result[position] is not None or not wanted:
+            continue
+        first_compact = _compact_for_style_key(first_lines[position])
+        matches = []
+        for index, resource in form_resources:
+            if index in claimed:
+                continue
+            label_compact = _compact_for_style_key(resource.get("label"))
+            if label_compact and (
+                first_compact.startswith(label_compact) or label_compact.startswith(first_compact)
+            ):
+                matches.append(index)
+        if len(matches) == 1:
+            claimed.add(matches[0])
+            result[position] = matches[0]
+        elif len(matches) > 1:
+            prefix_blocked.add(position)
+
+    # Position stage: only when counts agree, and only if unclaimed.
+    if len(form_resources) == len(styles):
+        for position in range(len(styles)):
+            if result[position] is not None or position in prefix_blocked:
+                continue
+            index = form_resources[position][0]
+            if index not in claimed:
+                claimed.add(index)
+                result[position] = index
+    return result
+
+
 def history_scope(html: str) -> str | None:
     match = HISTORY_SCOPE_RE.search(html)
     return match.group(0) if match else None
@@ -856,6 +1000,9 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
         "appendix_tables": appendix_tables,
         "appendix_table_rows": appendix_table_rows,
         "appendix_styles": appendix_styles,
+        # Explicit style -> resource mapping, mirroring
+        # appendix_table_resource_index above (issue #128).
+        "appendix_style_resource_index": build_style_resource_map(appendix_styles, resources),
         "chapters": chapters,
         "deleted_headings": deleted_headings,
         "resources": resources,
