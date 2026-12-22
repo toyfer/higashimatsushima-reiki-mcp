@@ -1583,6 +1583,8 @@ async function callTool(env, name, args) {
         heading: row.heading || "",
         heading_match: headingMatch,
         kind: row.kind || "",
+        unit_id: unitId(row.law_id, { label: row.label, kind: row.kind, unitIndex: row.unit_index }),
+        unit_index: row.unit_index,
         source_url: row.source_url || "",
         score,
         snippet: window.snippet,

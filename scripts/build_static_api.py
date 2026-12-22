@@ -117,6 +117,31 @@ def validate_built_api(api_root: Path, index: list[dict[str, Any]], data_version
                 )
             ):
                 problems.append(f"bad_appendix_table_rows:{law_id}")
+        # appendix_style_resource_index must stay parallel to appendix_styles:
+        # one entry per style, each either null or an index into resources.
+        # (The appendix_table_resource_index check is deliberately separate.)
+        style_index_value = data.get("appendix_style_resource_index")
+        if style_index_value is not None:
+            styles_value = data.get("appendix_styles")
+            if styles_value is None:
+                styles_value = []
+            resources_value = data.get("resources")
+            resource_count = len(resources_value) if isinstance(resources_value, list) else 0
+            if (
+                not isinstance(style_index_value, list)
+                or not isinstance(styles_value, list)
+                or len(style_index_value) != len(styles_value)
+                or any(
+                    entry is not None
+                    and (
+                        isinstance(entry, bool)
+                        or not isinstance(entry, int)
+                        or not (0 <= entry < resource_count)
+                    )
+                    for entry in style_index_value
+                )
+            ):
+                problems.append(f"bad_appendix_style_resource_index:{law_id}")
         articles = data.get("articles")
         if not isinstance(articles, list):
             problems.append(f"bad_articles_type:{law_id}")

@@ -768,3 +768,100 @@ test("law_id search reports that the global posting cap does not apply (#115)", 
     restore();
   }
 });
+
+// fixtures/worker_global_style_chunks.json (issue #128): two appendix_style
+// chunks for r122RG00001973 plus a decoy article that merely mentions 様式第2号.
+const STYLE_CHUNKS = [
+  {
+    i: 0,
+    law_id: "r122RG00001973",
+    title: "東松島市出身学生等生活支援給付金交付規則",
+    label: "様式第1号(第5条関係)",
+    heading: "",
+    kind: "appendix_style",
+    source_url: "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00001973.html",
+    content_status: "external_resource_only",
+    snippet: "様式第1号(第5条関係)",
+    text: "様式第1号(第5条関係)",
+    unit_index: 1,
+    resource: { label: "様式第1号(第5条関係)", href: "word/r122FG00016775.rtf", image_url: "word/r122FG00016775s.png" },
+    weight: 3,
+  },
+  {
+    i: 1,
+    law_id: "r122RG00001973",
+    title: "東松島市出身学生等生活支援給付金交付規則",
+    label: "様式第2号(第5条関係)",
+    heading: "",
+    kind: "appendix_style",
+    source_url: "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00001973.html",
+    content_status: "external_resource_only",
+    snippet: "様式第2号(第5条関係)",
+    text: "様式第2号(第5条関係)",
+    unit_index: 2,
+    resource: { label: "様式第2号(第5条関係)", href: "word/r122FG00016776.rtf", image_url: "word/r122FG00016776s.png" },
+    weight: 5,
+  },
+  {
+    i: 2,
+    law_id: "r122RG00001973",
+    title: "東松島市出身学生等生活支援給付金交付規則",
+    label: "第5条",
+    heading: "(支給の申請)",
+    kind: "article",
+    source_url: "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00001973.html",
+    content_status: "complete",
+    snippet: "第5条 給付金の支給を受けようとする者は、在籍証明書(様式第2号)その他市長が必要と認める書類を添えて申請しなければならない。",
+    text: "第5条 給付金の支給を受けようとする者は、在籍証明書(様式第2号)その他市長が必要と認める書類を添えて申請しなければならない。",
+    weight: 1,
+  },
+];
+
+test("global search surfaces appendix_style units with resource (#128)", async () => {
+  const { impl } = pagesRouter(buildSearchRoutes(STYLE_CHUNKS));
+  const restore = mockFetch(impl);
+  try {
+    const payload = toolText(await callTool("search_laws_by_content", { query: "様式第2号" }));
+    const styleHit = payload.results.find((row) => row.kind === "appendix_style");
+    assert.ok(styleHit, JSON.stringify(payload.results));
+    assert.equal(styleHit.unit_id, "r122RG00001973#appendix_style-2");
+    assert.equal(styleHit.unit_index, 2);
+    assert.equal(styleHit.content_status, "external_resource_only");
+    assert.equal(styleHit.resource.href, "word/r122FG00016776.rtf");
+    assert.equal(
+      styleHit.resource.href_url,
+      "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/word/r122FG00016776.rtf"
+    );
+    const decoy = payload.results.find((row) => row.kind === "article");
+    assert.ok(decoy, JSON.stringify(payload.results));
+    assert.equal(decoy.resource, null);
+    assert.ok(payload.results.indexOf(styleHit) < payload.results.indexOf(decoy));
+
+    const first = toolText(await callTool("search_laws_by_content", { query: "様式第1号" }));
+    const firstHit = first.results.find((row) => row.kind === "appendix_style");
+    assert.ok(firstHit, JSON.stringify(first.results));
+    assert.equal(firstHit.unit_id, "r122RG00001973#appendix_style-1");
+    assert.equal(firstHit.unit_index, 1);
+    assert.equal(firstHit.resource.href, "word/r122FG00016775.rtf");
+
+    for (const args of [
+      { query: "様式第2号", scope: "law" },
+      { query: "様式第2号", group_by: "law" },
+    ]) {
+      const grouped = toolText(await callTool("search_laws_by_content", args));
+      const candidates = [
+        ...grouped.results,
+        ...grouped.results.flatMap((row) => row.matches || []),
+      ];
+      const hit = candidates.find((row) => row.kind === "appendix_style");
+      assert.ok(hit, `${JSON.stringify(args)}: ${JSON.stringify(grouped.results)}`);
+      assert.equal(hit.unit_id, "r122RG00001973#appendix_style-2");
+      assert.equal(
+        hit.resource.href_url,
+        "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/word/r122FG00016776.rtf"
+      );
+    }
+  } finally {
+    restore();
+  }
+});
