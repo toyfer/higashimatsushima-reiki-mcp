@@ -232,6 +232,93 @@ test("search_laws_by_content rejects single-char queries and fails loudly on mis
   }
 });
 
+test("search manifest format version 1 serves normally", async () => {
+  const { impl, requested } = pagesRouter(CORPUS_ROUTES);
+  const restore = mockFetch(impl);
+  try {
+    const payload = toolText(await callTool("search_laws_by_content", { query: "公募" }));
+    assert.equal(payload.count, 1);
+    assert.equal(payload.results[0].law_id, "r122RG00000033");
+    assert.ok(requested.some((u) => u.includes("/api/search/manifest.json")));
+    assert.ok(requested.some((u) => u.includes("postings-")));
+  } finally {
+    restore();
+  }
+});
+
+test("search manifest format version 2 errors before fetching any shard", async () => {
+  const routes = buildSearchRoutes(CORPUS_CHUNKS);
+  routes["/api/search/manifest.json"] = { ...routes["/api/search/manifest.json"], version: 2 };
+  const { impl, requested } = pagesRouter(routes);
+  const restore = mockFetch(impl);
+  try {
+    const body = await callTool("search_laws_by_content", { query: "公募" });
+    assert.equal(body.result.isError, true);
+    const text = body.result.content[0].text;
+    assert.match(text, /search index format version unsupported/);
+    assert.match(text, /version=2/);
+    assert.match(text, /supported versions=\[1\]/);
+    assert.match(text, /Republish the search index with a supported builder/);
+    assert.equal(requested.length, 1);
+    assert.ok(requested.some((u) => u.includes("/api/search/manifest.json")));
+    assert.ok(!requested.some((u) => u.includes("postings-")));
+    assert.ok(!requested.some((u) => u.includes("chunks-")));
+  } finally {
+    restore();
+  }
+});
+
+test("search manifest without a version errors the same way before fetching any shard", async () => {
+  const routes = buildSearchRoutes(CORPUS_CHUNKS);
+  const manifest = { ...routes["/api/search/manifest.json"] };
+  delete manifest.version;
+  routes["/api/search/manifest.json"] = manifest;
+  const { impl, requested } = pagesRouter(routes);
+  const restore = mockFetch(impl);
+  try {
+    const body = await callTool("search_laws_by_content", { query: "公募" });
+    assert.equal(body.result.isError, true);
+    const text = body.result.content[0].text;
+    assert.match(text, /search index format version unsupported/);
+    assert.match(text, /version=missing/);
+    assert.match(text, /supported versions=\[1\]/);
+    assert.match(text, /Republish the search index with a supported builder/);
+    assert.equal(requested.length, 1);
+    assert.ok(!requested.some((u) => u.includes("postings-")));
+    assert.ok(!requested.some((u) => u.includes("chunks-")));
+  } finally {
+    restore();
+  }
+});
+
+test("unsupported manifest version does not fail reiki_status or law_id-scoped search", async () => {
+  const routes = buildSearchRoutes(
+    CORPUS_CHUNKS,
+    {
+      "/api/meta.json": { data_version: "fx", law_count: 1 },
+      "/api/health.json": { ok: true, law_count: 1, expected_count: 1, failure_count: 0 },
+      "/api/laws/r122RG00000070.json": SCOPE_LAW,
+    }
+  );
+  routes["/api/search/manifest.json"] = { ...routes["/api/search/manifest.json"], version: 2 };
+  const { impl, requested } = pagesRouter(routes);
+  const restore = mockFetch(impl);
+  try {
+    const status = toolText(await callTool("reiki_status", {}));
+    assert.equal(status.search.published, true);
+    assert.equal(status.search.version, 2);
+    assert.equal(status.search.data_version, "fx");
+
+    requested.length = 0;
+    const scoped = toolText(await callTool("search_laws_by_content", { query: "手数料", law_id: "r122RG00000070", limit: 5 }));
+    assert.ok(scoped.count > 0);
+    assert.equal(scoped.pages_fetches, 1);
+    assert.ok(!requested.some((u) => u.includes("/api/search/")));
+  } finally {
+    restore();
+  }
+});
+
 test("exact verification blocks number-boundary false hits, ranks exact above approximate, and exposes counters", async () => {
   const { impl } = pagesRouter(CORPUS_ROUTES);
   const restore = mockFetch(impl);
