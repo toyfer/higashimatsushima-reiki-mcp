@@ -525,7 +525,14 @@ def store_sweep_laws(
     previously stored version untouched. ``parser_commit``, when given,
     is only persisted together with a stored law (it names the commit
     that produced the stored JSON, D2), so an all-unchanged sweep under
-    a new parser does not rewrite the header.
+    a new parser does not rewrite the header. The same rule covers the
+    rest of the provenance header (the ``generated_from`` menu/date):
+    those fields persist only when at least one law was stored, so a
+    prune-only run -- like an all-unchanged one -- leaves them
+    untouched and saves the manifest with entries removed but the
+    provenance header byte-identical (only the derived law count /
+    fetched-at range, which validate checks against the entries, are
+    refreshed).
 
     Returns ``{"stored": [...], "unchanged": [...], "pruned": [...],
     "failed": [{"id", "reason"}], "counts": {"stored": n, "unchanged": n,
@@ -544,8 +551,9 @@ def store_sweep_laws(
         if prune_shrink_guard_tripped(len(index_ids), manifest_count_before):
             raise SweepShrinkGuardError(len(index_ids), manifest_count_before)
     manifest.setdefault("schema_version", schema_version)
-    if parser_commit:
-        manifest["parser_commit"] = parser_commit
+    # parser_commit is NOT set here: it persists only together with a
+    # stored law (see the stored path below), so an all-unchanged or
+    # prune-only sweep under a new parser leaves the header untouched.
     stored: list[str] = []
     unchanged: list[str] = []
     failed: list[dict[str, str]] = []
@@ -570,6 +578,9 @@ def store_sweep_laws(
             continue
         manifest.setdefault("laws", {})[prepared_id] = entry
         stored.append(prepared_id)
+        # First successful store persists the provenance header (D2).
+        if parser_commit:
+            manifest["parser_commit"] = parser_commit
         _refresh_header(manifest, menu_sha256=menu_sha256, content_current_date=content_current_date)
         save_manifest(data_root, manifest)
     stored = list(dict.fromkeys(stored))
@@ -586,7 +597,15 @@ def store_sweep_laws(
             (manifest.get("laws") or {}).pop(law_id, None)
             pruned.append(law_id)
         if pruned:
-            _refresh_header(manifest, menu_sha256=menu_sha256, content_current_date=content_current_date)
+            if stored:
+                _refresh_header(manifest, menu_sha256=menu_sha256, content_current_date=content_current_date)
+            else:
+                # Prune-only run: no law was stored, so the provenance
+                # header (parser_commit, generated_from menu/date) is
+                # left byte-identical; only the derived law count /
+                # fetched-at range are refreshed (validate checks them
+                # against the remaining entries).
+                _refresh_header(manifest)
             save_manifest(data_root, manifest)
     return {
         "stored": stored,

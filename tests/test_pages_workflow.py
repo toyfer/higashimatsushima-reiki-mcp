@@ -74,8 +74,9 @@ class WorkflowSecurityAndSafetyTest(unittest.TestCase):
 
     def test_daily_chain_sweeps_then_renders_from_data(self) -> None:
         # PR-B / review F3: on changed days only, daily-diff sweep
-        # first, then a from-data Pages render (fresh checkout sees
-        # the sweep's data commit). The fetch full-build call is gone.
+        # first, then a from-data Pages render (checkout_ref makes its
+        # checkout land on the sweep's data commit, H1). The fetch
+        # full-build call is gone.
         self.assertIn("uses: ./.github/workflows/data-sweep.yml", self.daily)
         self.assertLess(
             self.daily.index("uses: ./.github/workflows/data-sweep.yml"),
@@ -92,9 +93,56 @@ class WorkflowSecurityAndSafetyTest(unittest.TestCase):
         for job in (sweep_job, publish_job):
             self.assertIn("needs.check.outputs.changed == 'true'", job)
         # F3 stays visibly closed: quiet days are one city fetch (the
-        # menu check); collection happens only inside the called sweep.
+        # menu check). On changed days collection runs twice (check
+        # job for its status/issue outputs, then the called sweep).
         self.assertIn("F3", self.daily)
         self.assertIn("exactly one city fetch", self.daily)
+        self.assertIn("collects once for its status/issue outputs", self.daily)
+        self.assertIn("called sweep collects again", self.daily)
+        self.assertNotIn("index collection runs only inside that called sweep", self.daily)
+
+    def test_daily_publish_passes_branch_ref_as_checkout_ref(self) -> None:
+        # H1: a reusable call's checkout defaults to the caller event
+        # commit (pre-sweep), so the publish caller must pass its
+        # branch ref; the needs ordering guarantees the sweep that
+        # pushed to that ref has finished before publish starts.
+        jobs_block = extract_top_level_block(self.daily, "jobs")
+        _check, rest = jobs_block.split("\n  data-sweep:", 1)
+        sweep_job, publish_job = rest.split("\n  publish:", 1)
+        self.assertIn("needs: [check, data-sweep]", publish_job)
+        self.assertIn("checkout_ref: ${{ github.ref_name }}", publish_job)
+        self.assertNotIn("checkout_ref:", sweep_job)
+
+    def test_pages_checkout_ref_input_defaults_empty_and_is_consumed(self) -> None:
+        # H1: both the call and the (symmetric) dispatch inputs declare
+        # checkout_ref, defaulting to empty -- actions/checkout's own
+        # default is the triggering event ref/SHA, so unset means no
+        # ref override and every existing path behaves as before.
+        on_block = extract_top_level_block(self.pages, "on")
+        blocks = re.findall(r"checkout_ref:\n(.*?)type: string", on_block, re.DOTALL)
+        self.assertEqual(len(blocks), 2)
+        for block in blocks:
+            self.assertIn("required: false", block)
+            self.assertIn("default: ''", block)
+        self.assertIn("ref: ${{ inputs.checkout_ref }}", self.pages)
+        self.assertNotIn("inputs.checkout_ref ||", self.pages)
+
+    def test_pages_records_checked_out_head_for_build_and_guard(self) -> None:
+        # H1: github.sha is the caller event SHA in a reusable call,
+        # so the build's commit_sha (BUILD_COMMIT) and the issue-#74
+        # guard's HEAD must be the actually checked-out HEAD. With no
+        # checkout_ref the checkout defaults to the event SHA, so this
+        # is the same value as before on every existing path.
+        checkout_at = self.pages.index("uses: actions/checkout@v7")
+        record_at = self.pages.index("id: checkout_head")
+        guard_at = self.pages.index("Guard against sample downgrade")
+        self.assertLess(checkout_at, record_at)
+        self.assertLess(record_at, guard_at)
+        self.assertIn('echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"', self.pages)
+        self.assertIn("HEAD_SHA: ${{ steps.checkout_head.outputs.sha }}", self.pages)
+        self.assertEqual(self.pages.count("BUILD_COMMIT: ${{ steps.checkout_head.outputs.sha }}"), 2)
+        self.assertNotIn("BUILD_COMMIT: ${{ github.sha }}", self.pages)
+        self.assertNotIn("HEAD_SHA: ${{ github.sha }}", self.pages)
 
     def test_pages_scheduled_and_push_paths_render_from_data(self) -> None:
         # PR-B: the guard emits an effective from_data per event --

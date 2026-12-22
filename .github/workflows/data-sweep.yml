@@ -11,7 +11,10 @@ name: Data sweep (fetch and store ordinance bodies)
 # - workflow_call: daily-reiki-check calls daily-diff on changed days
 #   only (quiet days never reach this workflow, so its index
 #   collection -- which runs unconditionally once called -- is gated
-#   by the caller's menu check; review F3 stays closed).
+#   by the caller's menu check; review F3 stays closed). On a changed
+#   day that collection is the second one: the caller's check job has
+#   already collected the index once for its status/issue outputs;
+#   quiet days collect nowhere.
 # - schedule: weekly full sweep (Sat 17:47 UTC = Sun 02:47 JST), 90
 #   minutes before the Pages weekly from-data render and clear of
 #   the daily check's 18:17 UTC slot. Schedule events carry no

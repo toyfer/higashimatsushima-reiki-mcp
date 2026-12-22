@@ -55,6 +55,11 @@ on:
         required: false
         default: false
         type: boolean
+      checkout_ref:
+        description: 'Branch, tag or SHA to check out instead of the triggering event ref/SHA. Empty (default) keeps the actions/checkout default for the event'
+        required: false
+        default: ''
+        type: string
       delay_seconds:
         description: 'Delay between ordinance page fetches'
         required: true
@@ -82,6 +87,11 @@ on:
         required: false
         default: false
         type: boolean
+      checkout_ref:
+        description: 'Branch, tag or SHA to check out instead of the caller event ref/SHA (a reusable call sees the caller github context). Empty (default) keeps the actions/checkout default; the daily chain passes its branch ref so the publish checkout lands on the sweep commit just pushed'
+        required: false
+        default: ''
+        type: string
       delay_seconds:
         description: 'Delay between ordinance page fetches'
         required: false
@@ -113,10 +123,28 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
+          # H1: a reusable call's github context is the caller's, so with
+          # no ref the checkout defaults to the caller event's ref/SHA --
+          # on the daily chain the pre-sweep commit, not the data commit
+          # the sweep job just pushed. checkout_ref (empty by default,
+          # which is actions/checkout's own default: the triggering
+          # event ref/SHA) overrides that; the daily chain passes the
+          # branch ref, and fetch-depth: 0 then lands on its current tip.
+          ref: ${{ inputs.checkout_ref }}
           # Full history: a merged pull request makes github.event.before the
           # tip of the previous branch tip, which can be many commits back, and
           # a shallow clone would make the diff below silently skip the build.
           fetch-depth: 0
+
+      # Record the commit actually checked out. github.sha is the caller
+      # event's SHA in a reusable call, which differs from HEAD exactly
+      # when checkout_ref is set, so BUILD_COMMIT and the guard's HEAD
+      # must come from the checkout itself. When checkout_ref is unset
+      # the checkout defaults to the event SHA, so HEAD == github.sha
+      # and every existing path is unchanged.
+      - name: Record checked-out commit
+        id: checkout_head
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -135,7 +163,7 @@ jobs:
           FROM_DATA: ${{ inputs.from_data }}
           CACHE_BUSTER: ${{ github.run_id }}-${{ github.run_attempt }}
           BEFORE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ steps.checkout_head.outputs.sha }}
         run: |
           # Issues #27/#29/#33: fail closed whenever the published state cannot
           # be established, including manual runs. Only an explicit
@@ -294,7 +322,7 @@ jobs:
           # push and schedule events have no inputs, so the fallback is required
           # or the empty string reaches --delay and the script exits at once.
           BUILD_DELAY: ${{ inputs.delay_seconds || '0.35' }}
-          BUILD_COMMIT: ${{ github.sha }}
+          BUILD_COMMIT: ${{ steps.checkout_head.outputs.sha }}
           # Effective render source: an explicit call/dispatch input
           # wins, otherwise the guard's per-event decision (scheduled
           # and push full builds are always from-data, PR-B).
@@ -310,7 +338,7 @@ jobs:
         if: steps.guard.outputs.mode == 'sample' && steps.index_changed.outputs.changed == 'true'
         env:
           BUILD_DELAY: ${{ inputs.delay_seconds || '0.35' }}
-          BUILD_COMMIT: ${{ github.sha }}
+          BUILD_COMMIT: ${{ steps.checkout_head.outputs.sha }}
           FROM_DATA: ${{ steps.guard.outputs.from_data || 'false' }}
         run: |
           if [ "$FROM_DATA" = "true" ]; then

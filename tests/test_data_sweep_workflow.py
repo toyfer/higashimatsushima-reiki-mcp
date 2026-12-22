@@ -30,6 +30,14 @@ class DataSweepWorkflowTest(unittest.TestCase):
         for forbidden in ("push:", "pull_request"):
             self.assertNotIn(forbidden, self.on_block)
 
+    def test_changed_day_collection_is_second_not_only_collection(self) -> None:
+        # L2 (wording): on a changed day the caller's check job has
+        # already collected the index once for its status/issue
+        # outputs, so this sweep's collection is the second; quiet
+        # days never reach this workflow and collect nowhere.
+        self.assertIn("already collected the index once for its status/issue outputs", self.sweep)
+        self.assertIn("quiet days collect nowhere", self.sweep)
+
     def test_weekly_schedule_slot(self) -> None:
         # DESIGN-era wiring (PR-B): Sat 17:47 UTC, 90 min before the
         # Pages weekly render, clear of the daily check's 18:17 UTC.

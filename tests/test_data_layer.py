@@ -520,6 +520,54 @@ class SweepStoreTest(unittest.TestCase):
             self.assertEqual(data_layer.validate_data(root), [])
             self.assertEqual(data_layer.validate_data(root, previous_manifest=previous), [])
 
+    def test_prune_only_week_keeps_provenance_header(self) -> None:
+        # L1: a prune-only week (stored=0) must not rewrite the
+        # provenance header -- parser_commit and the generated_from
+        # menu/date stay byte-identical even under a newer parser /
+        # newer menu, exactly like the all-unchanged case. Only the
+        # derived law_count (which validate checks against the
+        # entries) moves, the pruned entry/dir are gone, and the
+        # post-prune tree validates clean.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            ids = [f"r122RG{10000000 + i:08d}" for i in range(1, 11)]
+            data_layer.store_sweep_laws(
+                root,
+                [fetch_for(law_id, make_page(f"T{i}", f"sentence {i}。"), title=f"T{i}") for i, law_id in enumerate(ids, start=1)],
+                parser_commit="p1",
+                menu_sha256="m1",
+                content_current_date="2026-12-01",
+            )
+            before = data_layer.load_manifest(root)
+            self.assertEqual(before["parser_commit"], "p1")
+            self.assertEqual(before["generated_from"]["menu_sha256"], "m1")
+            self.assertEqual(before["generated_from"]["content_current_date"], "2026-12-01")
+            kept = ids[:9]
+            doomed = ids[9]
+            report = data_layer.store_sweep_laws(
+                root,
+                [],
+                parser_commit="p2-newer",
+                prune_index_ids=kept,
+                menu_sha256="m2",
+                content_current_date="2026-12-02",
+            )
+            self.assertEqual(report["counts"], {"stored": 0, "unchanged": 0, "pruned": 1, "failed": 0})
+            self.assertEqual(report["pruned"], [doomed])
+            self.assertFalse((root / "laws" / doomed).exists())
+            after = data_layer.load_manifest(root)
+            self.assertEqual(sorted(after["laws"]), kept)
+            # Provenance header unchanged...
+            self.assertEqual(after["parser_commit"], "p1")
+            self.assertEqual(after["generated_from"]["menu_sha256"], "m1")
+            self.assertEqual(after["generated_from"]["content_current_date"], "2026-12-01")
+            self.assertEqual(after["attribution"]["content_current_date"], "2026-12-01")
+            # ...while the derived count tracks the remaining entries.
+            self.assertEqual(after["generated_from"]["law_count"], 9)
+            self.assertEqual(after["fetched_at_range"], before["fetched_at_range"])
+            self.assertEqual(data_layer.validate_data(root), [])
+            self.assertEqual(data_layer.validate_data(root, previous_manifest=before), [])
+
     def test_without_prune_index_ids_nothing_is_pruned(self) -> None:
         # Default (daily-diff / merge-only) behaviour is unchanged: an
         # absent-from-batch law is kept.
