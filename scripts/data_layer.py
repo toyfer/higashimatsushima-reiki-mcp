@@ -23,7 +23,10 @@ Each stored manifest entry also records the per-law extraction outcome
 (``extraction``: stored under the body-layer scope -- amendment A1 §1);
 failed laws in a batch are recorded in the batch report returned by
 ``store_laws`` (``{"stored": [...], "failed": [{"id", "reason"}]}``),
-which the backfill caller persists as its coverage report.
+which the backfill caller persists as its coverage report. The
+changed-only sweep path is ``store_sweep_laws`` (design step 5): a law
+whose wire/source/text triple and metadata still match its manifest
+entry is reported unchanged and left completely untouched.
 
 The manifest header carries ``schema_version`` (law.json shape, starts at 1),
 ``parser_commit`` (the scripts-tree commit that produced the stored JSON),
@@ -396,6 +399,123 @@ def store_laws(
     _refresh_header(manifest, menu_sha256=menu_sha256, content_current_date=content_current_date)
     save_manifest(data_root, manifest)
     return {"stored": stored, "failed": failed}
+
+
+def _sweep_entry_matches(data_root: Path, law_id: str, stored: Any, prepared: dict[str, Any]) -> bool:
+    """True when a prepared sweep entry is identical to the stored entry.
+
+    Identity is the D4 hash triple plus the two manifest metadata fields
+    the index supplies: ``wire_sha256`` (fetch-time digest of the full
+    page), ``source_sha256`` (over the stored body layer), ``text_sha256``
+    (over the parsed plain text), ``index_title`` and ``source_url``.
+    ``fetched_at`` is deliberately *not* part of identity: a re-fetch of
+    an unchanged law must not churn its record (step 5). The stored
+    files must also still exist, so a manifest entry whose files were
+    lost is re-stored (healed) instead of reported unchanged.
+    """
+    if not isinstance(stored, dict):
+        return False
+    for key in ("wire_sha256", "source_sha256", "text_sha256", "index_title", "source_url"):
+        if str(stored.get(key) or "") != str(prepared.get(key) or ""):
+            return False
+    directory = law_dir(Path(data_root), law_id)
+    return (directory / "source.html").exists() and (directory / "law.json").exists()
+
+
+def store_sweep_laws(
+    data_root: Path,
+    fetches: Iterable[dict[str, Any]],
+    *,
+    parser_commit: str = "",
+    menu_sha256: str = "",
+    content_current_date: str = "",
+    schema_version: int = SUPPORTED_SCHEMA_VERSION,
+) -> dict[str, Any]:
+    """Changed-only store for fetch->store sweeps (design step 5, PR-A).
+
+    A new entry point rather than a flag on ``store_laws``: the existing
+    batch contract (``{"stored", "failed"}``, always-store, optional
+    ``replace`` pruning) is kept byte-for-byte intact for its current
+    callers, and the sweep gets its own report shape. Merge-only -- a
+    sweep never prunes laws absent from its batch (deletion policy is
+    the backfill/PR-B decision, not this store path); ``store_laws``'s
+    ``replace=True`` remains the pruning path.
+
+    Per law, the fetch is fully prepared first (body-layer extraction +
+    full-page parse, writing nothing -- the M3 contract), then the
+    prepared hash triple (wire/source/text) and metadata are compared
+    with the manifest entry (``_sweep_entry_matches``):
+
+    - all equal: the law is **unchanged**. Its files and manifest entry
+      are not touched at all (no ``fetched_at`` churn, no manifest save
+      for that law); a batch of only-unchanged laws leaves
+      ``data/manifest.json`` byte-identical, header included.
+    - otherwise: the law is stored through the existing amended path
+      (``_write_law_files`` + entry + per-law manifest save).
+
+    Wire-only change (wire differs, layer and text identical -- e.g.
+    template chrome outside the body layer changed): the law counts as
+    *stored*, not unchanged. ``wire_sha256`` is a fetch-time record, not
+    a stored artifact (amendment A1 §2): the new wire digest and the
+    real fetch time are recorded in the manifest entry, or the sweep
+    filter stays permanently dirty and every later sweep re-reports the
+    same cosmetic change as new. The rewritten law files are
+    byte-identical (source/text identity is unchanged), so the data
+    commit shows a manifest-only diff, which ``diff_manifests``
+    classifies as source-only churn (D4: record, no republication
+    urgency).
+
+    Failures follow the ``store_laws`` M3 contract: extraction failures
+    record the bare ``BODY_LAYER_EXTRACTION_REASONS`` reason, any other
+    per-law failure its message; one law's failure never aborts the
+    batch and never leaves inconsistent state -- a failed law keeps any
+    previously stored version untouched. ``parser_commit``, when given,
+    is only persisted together with a stored law (it names the commit
+    that produced the stored JSON, D2), so an all-unchanged sweep under
+    a new parser does not rewrite the header.
+
+    Returns ``{"stored": [...], "unchanged": [...], "failed": [{"id",
+    "reason"}], "counts": {"stored": n, "unchanged": n, "failed": n}}``.
+    """
+    fetches = list(fetches)
+    manifest = load_manifest(data_root)
+    manifest.setdefault("schema_version", schema_version)
+    if parser_commit:
+        manifest["parser_commit"] = parser_commit
+    stored: list[str] = []
+    unchanged: list[str] = []
+    failed: list[dict[str, str]] = []
+    for fetch in fetches:
+        law_id = str(fetch.get("id") or fetch.get("law_id") or "") if isinstance(fetch, dict) else ""
+        try:
+            prepared_id, layer, law_data, entry = _prepare_store(fetch)
+        except BodyLayerExtractionError as exc:
+            failed.append({"id": str(exc.law_id or law_id), "reason": exc.reason})
+            continue
+        except Exception as exc:
+            failed.append({"id": law_id, "reason": str(exc) or repr(exc)})
+            continue
+        existing = (manifest.get("laws") or {}).get(prepared_id)
+        if existing is not None and _sweep_entry_matches(data_root, prepared_id, existing, entry):
+            unchanged.append(prepared_id)
+            continue
+        try:
+            _write_law_files(data_root, prepared_id, layer, law_data)
+        except Exception as exc:
+            failed.append({"id": prepared_id, "reason": str(exc) or repr(exc)})
+            continue
+        manifest.setdefault("laws", {})[prepared_id] = entry
+        stored.append(prepared_id)
+        _refresh_header(manifest, menu_sha256=menu_sha256, content_current_date=content_current_date)
+        save_manifest(data_root, manifest)
+    stored = list(dict.fromkeys(stored))
+    unchanged = list(dict.fromkeys(unchanged))
+    return {
+        "stored": stored,
+        "unchanged": unchanged,
+        "failed": failed,
+        "counts": {"stored": len(stored), "unchanged": len(unchanged), "failed": len(failed)},
+    }
 
 
 def remove_law(data_root: Path, law_id: str) -> bool:
