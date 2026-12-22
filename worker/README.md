@@ -4,7 +4,7 @@ This Worker wraps the GitHub Pages static API and exposes it as a stateless MCP 
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /` | Service description, tool names, and the configured Pages base |
+| `GET /` | Status JSON: `{server, version, status: "ok", transport, endpoint: "POST /mcp"}` |
 | `GET /health` | Readiness: Worker plus published API. `ok: false` with HTTP 503 when Pages cannot be fetched or the published API reports failures |
 | `GET /live` | Liveness only. Always HTTP 200 with `ok: true`; does not fetch Pages |
 | `GET /mcp` | Human-readable endpoint description |
@@ -19,10 +19,10 @@ This Worker wraps the GitHub Pages static API and exposes it as a stateless MCP 
 
 `POST /mcp` accepts two credentials:
 
-- **Static Bearer token** (`AUTH_TOKEN` secret): the original scheme, still used by Muse. A request whose `Authorization: Bearer <token>` matches is served directly.
+- **Static Bearer token** (`AUTH_TOKEN` secret): the original scheme, still used by Muse. The token is accepted with or without the `Bearer ` prefix (prefix match is case-insensitive); the comparison is timing-safe.
 - **OAuth 2.1 access token**: for clients that cannot carry a static token, such as ChatGPT. Any other `POST /mcp` request is handed to `@cloudflare/workers-oauth-provider`, which validates the access token (stored in the `OAUTH_KV` namespace) and returns a `401` with a `WWW-Authenticate` challenge when there is none. The authorization flow is: discovery via the well-known metadata above, dynamic client registration at `/register`, a password-gated consent page at `/authorize`, and code exchange at `/token` (PKCE S256; scopes `mcp` and `offline_access`).
 
-The consent page asks for the `OAUTH_PASSWORD` secret (same value as the other toys-master MCP servers). If `OAUTH_PASSWORD` is unset, `/authorize` refuses with HTTP 503 and no tokens can be issued; the static Bearer path is unaffected. The public endpoints (`GET /`, `/live`, `/health`, `GET /mcp`) stay unauthenticated, as before.
+The consent page asks for the `OAUTH_PASSWORD` secret (same value as the other toys-master MCP servers). If `OAUTH_PASSWORD` is unset, `/authorize` refuses with HTTP 503 and no tokens can be issued; the static Bearer path is unaffected. Consent always grants the `mcp` scope (`offline_access` only when requested), and the handler itself rejects OAuth tokens that do not carry `mcp` with `403 insufficient_scope`. The public endpoints (`GET /`, `/live`, `/health`, `GET /mcp`) stay unauthenticated, as before.
 
 ### Registering in ChatGPT
 
@@ -119,24 +119,31 @@ curl -s http://localhost:8787/health
 curl -s http://localhost:8787/mcp
 curl -s -X POST http://localhost:8787/mcp \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $AUTH_TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 curl -s -X POST http://localhost:8787/mcp \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $AUTH_TOKEN" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reiki_status","arguments":{}}}'
 ```
 
 ## Deploy
 
-Deployment needs a Cloudflare account and an authenticated Wrangler session. This repository work does not deploy the Worker by itself.
+Deployment needs a Cloudflare account and an authenticated Wrangler session. This repository work does not deploy the Worker by itself. CI (`deploy-worker.yml`) is the standard path: it runs the tests, checks the published Pages index, generates the deploy config with `scripts/build-wrangler-config.mjs` (from the committed `wrangler.jsonc` template plus the `OAUTH_KV_ID` and `WORKER_DOMAIN` GitHub Variables and the `CLOUDFLARE_ACCOUNT_ID` GitHub Secret), and deploys with `wrangler deploy -c wrangler.deploy.jsonc`. The committed template carries no environment-specific IDs.
 
 ```bash
 cd worker
 npx wrangler login
-npx wrangler deploy
+# required, or the config build fails loudly: CLOUDFLARE_ACCOUNT_ID, OAUTH_KV_ID, WORKER_DOMAIN
+npm run deploy
 ```
 
-After deployment, point the MCP client at `https://<worker-host>/mcp`. `POST /mcp` requires `Authorization: Bearer <AUTH_TOKEN>`. Set the secret once with `wrangler secret put AUTH_TOKEN`. For the first deploy of a new Worker, `wrangler deploy --secrets-file` also works. `GET /`, `GET /live`, `GET /health`, `GET /mcp` and `OPTIONS` stay unauthenticated. Local development uses `worker/.dev.vars` (see `worker/.dev.vars.example`; the real file is git-ignored).
+After deployment, point the MCP client at `https://<worker-host>/mcp`. `POST /mcp` requires `Authorization: Bearer <AUTH_TOKEN>` (the raw token without the prefix is also accepted). Worker secrets are set once, never by CI: `wrangler secret put AUTH_TOKEN` and `wrangler secret put OAUTH_PASSWORD`; `secrets.required` in `wrangler.jsonc` makes a deploy fail loudly if one is missing. `GET /`, `GET /live`, `GET /health`, `GET /mcp` and `OPTIONS` stay unauthenticated. Local development uses `worker/.dev.vars` (see `worker/.dev.vars.example`; the real file is git-ignored) and `npm run dev` (`wrangler.dev.jsonc`).
 
 ## Auth note
 
-Only `POST /mcp` is authenticated, because the Worker consumes the account's Workers quota while the underlying GitHub Pages data is already public. When `AUTH_TOKEN` is unset (local tests), the check is skipped.
+Only `POST /mcp` is authenticated, because the Worker consumes the account's Workers quota while the underlying GitHub Pages data is already public. The check fails closed: when `AUTH_TOKEN` is unset, `POST /mcp` returns `503` instead of serving tools (including on the legacy fallback taken when the OAuth layer or its KV binding is unavailable).
+
+## Fleet SPEC conformance
+
+Worker-half conformance with SPEC v0.2 (MCP fleet common standard), recorded 2026-12-22: §1 wrangler template and shape, §2 deploy-from-GitHub, §3 dual-mode auth, §4 status surface, §5.2 logging, §6 secrets custody shape, and §7 tests (run in CI on pull requests via `test.yml` and gating deploy). Exceptions claimed: the Pages data pipeline remains a named exception (§9) — `pages.yml` and the data-layer scripts are not the Worker deploy and are unchanged by this conformance work.
