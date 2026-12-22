@@ -459,11 +459,14 @@ def store_sweep_laws(
     a stored artifact (amendment A1 §2): the new wire digest and the
     real fetch time are recorded in the manifest entry, or the sweep
     filter stays permanently dirty and every later sweep re-reports the
-    same cosmetic change as new. The rewritten law files are
-    byte-identical (source/text identity is unchanged), so the data
-    commit shows a manifest-only diff, which ``diff_manifests``
-    classifies as source-only churn (D4: record, no republication
-    urgency).
+    same cosmetic change as new. Only ``source.html`` is guaranteed
+    byte-identical here (source/text identity is unchanged): when the
+    wire change touches the unstored 書誌情報 apparatus, the full-page
+    parse yields updated fetch-recorded fields (``classification`` /
+    ``history``) and ``parse_warnings``, so ``law.json`` changes too --
+    which is correct behaviour (recording is the point) and still
+    classifies as source-only churn. Only a wire change outside every
+    parsed region leaves the data commit manifest-only.
 
     Failures follow the ``store_laws`` M3 contract: extraction failures
     record the bare ``BODY_LAYER_EXTRACTION_REASONS`` reason, any other

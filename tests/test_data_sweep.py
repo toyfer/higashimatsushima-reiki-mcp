@@ -171,6 +171,20 @@ class DailyDiffSelectionTest(unittest.TestCase):
             self.assertEqual(data_layer.load_manifest(root)["laws"][retitled]["index_title"], "NewTitle")
             self.assertEqual(data_layer.validate_data(root), [])
 
+    def test_select_laws_url_move_is_moved(self) -> None:
+        # URL-move branch of select_laws (F2): same title and
+        # source_page, changed url -> selected as moved. The law is
+        # in the manifest, so missing_from_manifest cannot mask it.
+        law_id = "r122RG00000001"
+        previous = {law_id: law_entry(law_id, "Same")}
+        current = {law_id: law_entry(law_id, "Same")}
+        current[law_id]["url"] = "https://example.invalid/reiki_honbun/moved/r122RG00000001.html"
+        self.assertEqual(current[law_id]["source_page"], previous[law_id]["source_page"])
+        self.assertEqual(
+            data_sweep.select_laws("daily-diff", current, previous, {law_id}),
+            {law_id: "moved"},
+        )
+
 
 class SweepFailureTest(unittest.TestCase):
     def test_extraction_failure_in_coverage_and_nonzero_main_exit(self) -> None:
