@@ -15,6 +15,174 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reiki_common import clean_text
 
 PRIMARY_RE = re.compile(r'<div id="primary".*?<!-- /本文 -->', re.S)
+# Body-layer storage (DESIGN amendment A1 revising D1): only the primary
+# region and the secondary region of a fetched page are stored in-repo,
+# each verbatim and concatenated in document order -- never the whole
+# page. The primary region is exactly the PRIMARY_RE span that
+# extract_structured_lines already scopes parsing to. The secondary
+# region is a div after the primary region whose id or class identifies
+# it as "secondary" (the amendment names <div class="secondary">; this
+# repo's page fixtures model the same region as <div id="secondary">,
+# so either identity marks it) AND which validates as the measured
+# secondary: its own extent (open tag to its own matching close, found
+# by a div-depth scan) must contain the title heading every law page
+# carries, <h2 class="heading-lv2A">. Non-validating candidates (e.g. a
+# navigation div that happens to carry the token) are skipped, never
+# stored, so excluded regions between a spurious candidate and the real
+# secondary (TOC etc.) cannot be pulled into the layer. Exactly one
+# validating candidate must exist: zero is ``secondary_unrecognized``
+# (or ``secondary_missing`` when no candidate div exists at all) and two
+# or more is ``secondary_ambiguous``. The region ends at the candidate
+# div's own close -- not at a tab-area landmark, which may nest inside
+# the secondary -- and unbalanced markup is ``secondary_unbalanced``.
+# Depth scan alone cannot tell a candidate's own close from a later
+# enclosing wrapper's close, so a validating extent that contains any
+# post-secondary landmark token (POST_SECONDARY_LANDMARK_TOKENS: regions
+# that in the measured anatomy only appear after the secondary) is also
+# ``secondary_unbalanced`` -- the candidate has no trustworthy own
+# close and nothing is stored. Landmark matching reuses the anchored
+# id/class matcher (_tag_marks), never raw substrings, so prose mentions
+# inside a balanced secondary cannot trip the guard.
+# Attribute matching is anchored to a real id/class attribute name, so
+# ``data-class="secondary"`` does not match. The failure-reason
+# vocabulary is BODY_LAYER_EXTRACTION_REASONS below; extraction is
+# fail-closed: exact primary+secondary, or a named failure, nothing in
+# between.
+_SECONDARY_DIV_RE = re.compile(r"<div\b[^>]*>", re.I)
+_DIV_TAG_RE = re.compile(r"<div\b[^>]*>|</div\s*>", re.I)
+_H2_TAG_RE = re.compile(r"<h2\b[^>]*>", re.I)
+# Attribute-name boundary: the character before id/class must not be a
+# name character or '-', so data-class=/data-id=/xclass= cannot match.
+_ID_CLASS_ATTR_RE = re.compile(r'(?<![\w-])(?:id|class)\s*=\s*"([^"]*)"', re.I)
+
+BODY_LAYER_EXTRACTION_REASONS = (
+    "primary_missing",
+    "secondary_missing",
+    "secondary_unrecognized",
+    "secondary_ambiguous",
+    "secondary_unbalanced",
+)
+
+# Regions that, in the measured anatomy (DESIGN-d1-amendment.md), only
+# ever appear after the secondary region: the 書誌情報 block
+# (shoshi-inf), the TOC rendering's joubun-toc container, and the
+# duplicate main_rules rendering. A validating candidate whose computed
+# extent contains any of these as an id/class attribute token has
+# swallowed later regions (its own close is missing and the depth scan
+# balanced at a later enclosing wrapper), so extraction fails closed
+# as secondary_unbalanced. tab-area is deliberately not a landmark: it
+# may legitimately nest inside a balanced secondary (H1).
+POST_SECONDARY_LANDMARK_TOKENS = (
+    "shoshi-inf",
+    "joubun-toc",
+    "main_rules",
+)
+_ANY_TAG_RE = re.compile(r"<[^>]+>")
+
+
+class BodyLayerExtractionError(ValueError):
+    """Named failure when a fetched page has no complete body layer."""
+
+    def __init__(self, reason: str, *, law_id: str = "") -> None:
+        self.reason = reason
+        self.law_id = law_id
+        where = f":{law_id}" if law_id else ""
+        super().__init__(f"body_layer_extraction_failed{where}:{reason}")
+
+
+def _tag_marks(tag_text: str, token: str) -> bool:
+    return any(token in match.group(1).split() for match in _ID_CLASS_ATTR_RE.finditer(tag_text))
+
+
+def _div_region_end(html: str, start: int) -> int | None:
+    """End offset (just past the close) of the div opening at ``start``.
+
+    Div-depth scan from the candidate's own open tag: nested div opens
+    (including a nested tab-area) increment the depth and only the
+    candidate's own matching close ends the region. Returns None when
+    the markup is unbalanced (no matching close before end of page).
+    """
+    depth = 0
+    for match in _DIV_TAG_RE.finditer(html, start):
+        text = match.group(0)
+        if text.lower().startswith("</"):
+            depth -= 1
+            if depth == 0:
+                return match.end()
+        elif text.rstrip().endswith("/>"):
+            if depth == 0:
+                return match.end()
+        else:
+            depth += 1
+    return None
+
+
+def _contains_title_heading(region: str) -> bool:
+    """True when ``region`` carries an <h2> marked heading-lv2A."""
+    return any(_tag_marks(tag.group(0), "heading-lv2A") for tag in _H2_TAG_RE.finditer(region))
+
+
+def _contains_post_secondary_landmark(region: str) -> bool:
+    """True when ``region`` carries a post-secondary landmark token.
+
+    Only id/class attribute tokens on actual tags count (via
+    ``_tag_marks``, the same matcher used for candidates and headings);
+    landmark strings appearing as text content do not match.
+    """
+    return any(
+        _tag_marks(tag.group(0), token)
+        for tag in _ANY_TAG_RE.finditer(region)
+        for token in POST_SECONDARY_LANDMARK_TOKENS
+    )
+
+
+def extract_body_layer(html: str) -> str:
+    """Return the stored body layer: primary region + secondary region.
+
+    Both regions are verbatim slices of the fetched page, concatenated in
+    document order. Raises BodyLayerExtractionError with a reason from
+    BODY_LAYER_EXTRACTION_REASONS -- there is no whole-page fallback and
+    no guessed secondary end.
+    """
+    primary = PRIMARY_RE.search(html)
+    if primary is None:
+        raise BodyLayerExtractionError("primary_missing")
+    candidates = [
+        tag
+        for tag in _SECONDARY_DIV_RE.finditer(html, primary.end())
+        if _tag_marks(tag.group(0), "secondary")
+    ]
+    if not candidates:
+        raise BodyLayerExtractionError("secondary_missing")
+    validating: list[tuple[int, int]] = []
+    for tag in candidates:
+        end = _div_region_end(html, tag.start())
+        if end is None:
+            # Unbalanced candidate: its extent cannot be delimited. If
+            # the rest of the page from here carries the title heading
+            # this candidate may be the (malformed) measured secondary,
+            # so fail closed as unbalanced rather than skipping it;
+            # otherwise it is simply a non-validating candidate.
+            if _contains_title_heading(html[tag.start() :]):
+                raise BodyLayerExtractionError("secondary_unbalanced")
+            continue
+        extent = html[tag.start() : end]
+        if _contains_title_heading(extent):
+            if _contains_post_secondary_landmark(extent):
+                # The depth scan balanced at a later close (e.g. an
+                # enclosing wrapper), not at this candidate's own close:
+                # the extent swallows regions that only ever appear
+                # after the secondary, so it cannot be trusted.
+                raise BodyLayerExtractionError("secondary_unbalanced")
+            validating.append((tag.start(), end))
+    if not validating:
+        raise BodyLayerExtractionError("secondary_unrecognized")
+    if len(validating) > 1:
+        raise BodyLayerExtractionError("secondary_ambiguous")
+    secondary_start, secondary_end = validating[0]
+    return primary.group(0) + html[secondary_start:secondary_end]
+
+
 # The page repeats every structural heading in a table of contents before the
 # body. TOC rows are <p class="toc_item-chapter"> / "toc_item-section" /
 # "toc_item-supplement" and may or may not carry a (第N条―第M条) range, so they

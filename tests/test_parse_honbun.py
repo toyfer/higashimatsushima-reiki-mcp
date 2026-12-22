@@ -6,8 +6,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from parse_honbun import (
     STYLE_SECTION_RE,
+    BodyLayerExtractionError,
     appendix_table_key,
     build_resource_map,
+    extract_body_layer,
     is_amendment_note,
     is_external_resource_only,
     parse_honbun,
@@ -922,3 +924,180 @@ class FigureAppendixTest(unittest.TestCase):
         self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, True, 2))
         self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, True))
         self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, False, 3))
+
+
+# Synthetic page shaped like the real anatomy in DESIGN-d1-amendment.md:
+# head/title + chrome, primary (head/article lines + table_section +
+# form_section), secondary (h2 + datenumber), tab-area TOC, shoshi block
+# (taikei span + history table), duplicate main_rules rendering. The
+# *-marker strings occur only in regions excluded from the body layer.
+REAL_PRIMARY = (
+    '<div id="primary" class="joubun showhistory"><div id="primaryInner">'
+    "<p>○東松島市テスト条例</p><p>令和7年4月1日</p><p>条例第1号</p>"
+    '<div class="article"><p class="title"><span>(趣旨)</span></p><p><span>第1条</span>　本文。</p></div>'
+    '<div class="table_section"><p><span>別表第1</span></p><table><tr><td>項目</td></tr></table></div>'
+    '<div class="form_section"><p class="num"><span>様式第1号</span></p></div>'
+    "</div></div><!-- /本文 -->"
+)
+REAL_SECONDARY = (
+    '<div class="secondary"><div class="heading-area">'
+    '<h2 class="heading-lv2A">東松島市テスト条例</h2>'
+    '<p class="datenumber-area mt04">令和7年4月1日　条例第1号</p>'
+    "</div></div>"
+)
+REAL_PAGE = (
+    "<html><head><title>head-marker-title</title></head><body><p>chrome-marker</p>"
+    + REAL_PRIMARY
+    + REAL_SECONDARY
+    + '<div class="tab-area"><p class="toc_item-chapter">toc-marker</p></div>'
+    + '<div id="shoshi-inf" class="tab-body"><div class="shoshi"><div>'
+    + '<span class="taikei-item">第1編 総規</span></div>'
+    + "<table><tr><td>◆</td><td>令和7年4月1日</td><td>条例第1号</td></tr></table>"
+    + "</div></div><!-- /書誌情報 -->"
+    + '<div class="main_rules"><p>duplicate-marker</p></div>'
+    + "</body></html>"
+)
+
+
+class BodyLayerExtractionTest(unittest.TestCase):
+    def test_returns_primary_plus_secondary_verbatim_and_excludes_the_rest(self) -> None:
+        layer = extract_body_layer(REAL_PAGE)
+        self.assertEqual(layer, REAL_PRIMARY + REAL_SECONDARY)
+        for marker in ("head-marker-title", "chrome-marker", "toc-marker", "duplicate-marker", "taikei-item", "shoshi-inf", "main_rules"):
+            self.assertNotIn(marker, layer)
+
+    def test_accepts_id_secondary_variant_used_by_repo_fixtures(self) -> None:
+        page = REAL_PAGE.replace('<div class="secondary">', '<div id="secondary">')
+        expected = REAL_PRIMARY + REAL_SECONDARY.replace('<div class="secondary">', '<div id="secondary">')
+        self.assertEqual(extract_body_layer(page), expected)
+
+    def test_fails_when_primary_is_missing(self) -> None:
+        pages = (
+            "<html><body><p>primary なし</p></body></html>",
+            REAL_PAGE.replace("<!-- /本文 -->", ""),
+        )
+        for page in pages:
+            with self.subTest(page=page[:30]):
+                with self.assertRaises(BodyLayerExtractionError) as caught:
+                    extract_body_layer(page)
+                self.assertEqual(caught.exception.reason, "primary_missing")
+
+    def test_fails_when_secondary_is_missing(self) -> None:
+        page = "<html><body>" + REAL_PRIMARY + '<div class="tab-area">toc</div></body></html>'
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_missing")
+
+    def test_succeeds_without_tab_area_landmark_after_secondary(self) -> None:
+        # The secondary region now ends at its own close, so the tab-area
+        # landmark after it is no longer required (H1).
+        page = REAL_PAGE.replace('<div class="tab-area">', '<div class="not-tab-area">')
+        self.assertEqual(extract_body_layer(page), REAL_PRIMARY + REAL_SECONDARY)
+
+    def test_nested_tab_area_inside_secondary_does_not_truncate_it(self) -> None:
+        nested_secondary = REAL_SECONDARY.replace(
+            '<p class="datenumber-area',
+            '<div class="tab-area"><p>inner-tab-marker</p></div><p class="datenumber-area',
+        )
+        page = REAL_PAGE.replace(REAL_SECONDARY, nested_secondary)
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + nested_secondary)
+        self.assertIn("inner-tab-marker", layer)
+        self.assertIn("datenumber-area", layer)
+        self.assertNotIn("toc-marker", layer)
+
+    def test_spurious_earlier_secondary_without_heading_is_skipped(self) -> None:
+        page = REAL_PAGE.replace(
+            REAL_SECONDARY,
+            '<div class="secondary">site-nav-marker</div>' + REAL_SECONDARY,
+        )
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + REAL_SECONDARY)
+        self.assertNotIn("site-nav-marker", layer)
+
+    def test_toc_after_spurious_secondary_is_not_pulled_into_layer(self) -> None:
+        page = REAL_PAGE.replace(
+            REAL_SECONDARY,
+            '<div class="secondary">banner-nav-marker</div>'
+            '<div class="toc"><p>toc-after-spurious-marker</p></div>' + REAL_SECONDARY,
+        )
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + REAL_SECONDARY)
+        self.assertNotIn("banner-nav-marker", layer)
+        self.assertNotIn("toc-after-spurious-marker", layer)
+
+    def test_data_class_attribute_does_not_match_secondary(self) -> None:
+        only_data_class = REAL_PAGE.replace('<div class="secondary">', '<div data-class="secondary">')
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(only_data_class)
+        self.assertEqual(caught.exception.reason, "secondary_missing")
+
+        spurious_data_class = REAL_PAGE.replace(
+            REAL_SECONDARY,
+            '<div data-class="secondary">dc-nav-marker</div>' + REAL_SECONDARY,
+        )
+        layer = extract_body_layer(spurious_data_class)
+        self.assertEqual(layer, REAL_PRIMARY + REAL_SECONDARY)
+        self.assertNotIn("dc-nav-marker", layer)
+
+    def test_two_validating_secondaries_fail_as_ambiguous(self) -> None:
+        page = REAL_PAGE.replace(REAL_SECONDARY, REAL_SECONDARY + REAL_SECONDARY)
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_ambiguous")
+
+    def test_unbalanced_secondary_fails_closed(self) -> None:
+        page = REAL_PAGE.replace(
+            REAL_SECONDARY,
+            '<div class="secondary"><div class="heading-area">'
+            '<h2 class="heading-lv2A">東松島市テスト条例</h2></div>',
+        )
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_unbalanced")
+
+    def test_secondary_without_title_heading_is_unrecognized(self) -> None:
+        page = REAL_PAGE.replace(REAL_SECONDARY, '<div class="secondary">site-nav-marker</div>')
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_unrecognized")
+
+    def test_unclosed_secondary_with_later_wrapper_close_fails_unbalanced(self) -> None:
+        # Review probe shape (F1): the secondary's final </div> is missing,
+        # so the depth scan would balance at the layout wrapper's close and
+        # swallow the TOC / shoshi / duplicate regions in between. The
+        # post-secondary landmarks inside that extent make it fail closed.
+        unclosed_secondary = REAL_SECONDARY[: -len("</div>")]
+        page = (
+            REAL_PAGE.replace("<body>", '<body><div id="layout-wrapper">', 1)
+            .replace(REAL_SECONDARY, unclosed_secondary)
+            .replace("</body></html>", "</div></body></html>")
+        )
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_unbalanced")
+
+    def test_landmark_strings_as_text_inside_balanced_secondary_do_not_trip_guard(self) -> None:
+        # Landmark tokens as plain text content (not id/class attributes)
+        # inside a balanced secondary must not trip the guard.
+        texty_secondary = REAL_SECONDARY.replace(
+            "</div></div>",
+            "<p>言及 shoshi-inf joubun-toc main_rules は本文中の文字列</p></div></div>",
+        )
+        page = REAL_PAGE.replace(REAL_SECONDARY, texty_secondary)
+        self.assertEqual(extract_body_layer(page), REAL_PRIMARY + texty_secondary)
+
+    def test_balanced_secondary_followed_by_tab_area_and_shoshi_extracts_exactly(self) -> None:
+        # Legitimate shape: a balanced secondary containing a nested
+        # tab-area, followed normally by tab-area / shoshi-inf /
+        # main_rules regions outside its extent, extracts exactly
+        # primary + secondary (the landmarks after it do not trip).
+        nested_secondary = REAL_SECONDARY.replace(
+            '<p class="datenumber-area',
+            '<div class="tab-area"><p>inner-tab-marker</p></div><p class="datenumber-area',
+        )
+        page = REAL_PAGE.replace(REAL_SECONDARY, nested_secondary)
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + nested_secondary)
+        for marker in ("toc-marker", "taikei-item", "shoshi-inf", "main_rules", "duplicate-marker"):
+            self.assertNotIn(marker, layer)

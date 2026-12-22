@@ -6,6 +6,18 @@ from html.parser import HTMLParser
 MENU_URL = "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_menu.html"
 USER_AGENT = "higashimatsushima-reiki-mcp/0.2 (+daily public-page change check)"
 
+# Single source of truth for the dataset attribution (DESIGN amendment A1):
+# the in-repo data layer manifest header and the published Pages API
+# meta.json both carry this block. The source URL reuses MENU_URL, the
+# repo's own constant for the reiki top page.
+DATASET_ATTRIBUTION = {
+    "source_name": "東松島市例規集",
+    "source_url": MENU_URL,
+    "copyright_note": "条文等のテキストは著作権法第13条の対象資料です。",
+    "authoritative_text_note": "最新かつ正本の条文は、東松島市の例規集（公式サイト）です。",
+    "processing_note": "本データ（解析済みJSON）は、東松島市例規集の公開HTMLを機械的に解析し、加工して作成したものです。",
+}
+
 _WS_RE = re.compile(r"\s+")
 
 

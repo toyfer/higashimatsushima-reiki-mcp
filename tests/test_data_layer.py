@@ -14,14 +14,29 @@ import data_layer
 
 
 def make_page(title: str, sentence: str) -> str:
+    # Synthetic page shaped like the real anatomy recorded in
+    # DESIGN-d1-amendment.md: head/title + chrome, primary body,
+    # secondary (h2 + datenumber), tab-area TOC, shoshi block
+    # (taikei span + history table), duplicate main_rules rendering.
+    # The *-marker strings live only in regions that must be excluded
+    # from the stored body layer.
     return (
-        "<html><head><title>t</title></head><body>"
-        '<div id="primary">'
+        "<html><head><title>head-title-marker</title></head><body><p>chrome-marker</p>"
+        '<div id="primary" class="joubun showhistory">'
         f"<p>○{title}</p><p>令和7年4月1日</p><p>条例第1号</p>"
         f"<p>(趣旨)</p><p>第1条　{sentence}</p>"
         "</div><!-- /本文 -->"
-        f'<div id="secondary"><h2 class="heading-lv2A">{title}</h2>'
-        '<span class="taikei-item">第1編 総規</span></div></body></html>'
+        '<div class="secondary"><div class="heading-area">'
+        f'<h2 class="heading-lv2A">{title}</h2>'
+        '<p class="datenumber-area mt04">令和7年4月1日　条例第1号</p>'
+        "</div></div>"
+        '<div class="tab-area"><p class="toc_item-chapter">toc-marker</p></div>'
+        '<div id="shoshi-inf" class="tab-body"><div class="shoshi"><div>'
+        '<span class="taikei-item">第1編 総規</span></div>'
+        "<table><tr><td>◆</td><td>令和7年4月1日</td><td>条例第1号</td></tr></table>"
+        "</div></div><!-- /書誌情報 -->"
+        '<div class="main_rules"><p>duplicate-marker</p></div>'
+        "</body></html>"
     )
 
 
@@ -42,7 +57,7 @@ class StoreTest(unittest.TestCase):
             root = Path(tmp) / "data"
             text_a = make_page("条例A", "本文Aである。")
             text_b = make_page("条例B", "本文Bである。")
-            manifest = data_layer.store_laws(
+            report = data_layer.store_laws(
                 root,
                 [
                     fetch_for("r122RG00000001", text_a, wire_sha256="wire-a", title="条例A", fetched_at="2026-12-01T01:00:00+00:00"),
@@ -52,6 +67,8 @@ class StoreTest(unittest.TestCase):
                 menu_sha256="menuhash",
                 content_current_date="令和8年6月26日",
             )
+            self.assertEqual(report, {"stored": ["r122RG00000001", "r122RG00000002"], "failed": []})
+            manifest = data_layer.load_manifest(root)
             self.assertEqual(manifest["schema_version"], 1)
             self.assertEqual(manifest["parser_commit"], "abc1234")
             self.assertEqual(manifest["generated_from"]["menu_sha256"], "menuhash")
@@ -61,17 +78,31 @@ class StoreTest(unittest.TestCase):
             self.assertEqual(manifest["fetched_at_range"]["latest"], "2026-12-02T01:00:00+00:00")
 
             entry = manifest["laws"]["r122RG00000001"]
-            self.assertEqual(entry["source_sha256"], hashlib.sha256(text_a.encode("utf-8")).hexdigest())
+            layer_a = data_layer.extract_body_layer(text_a)
+            self.assertEqual(entry["source_sha256"], hashlib.sha256(layer_a.encode("utf-8")).hexdigest())
+            self.assertNotEqual(entry["source_sha256"], hashlib.sha256(text_a.encode("utf-8")).hexdigest())
             self.assertEqual(entry["wire_sha256"], "wire-a")
             self.assertEqual(entry["fetched_at"], "2026-12-01T01:00:00+00:00")
             self.assertEqual(entry["index_title"], "条例A")
             self.assertTrue(entry["source_url"].endswith("/r122RG00000001.html"))
+            self.assertEqual(manifest["attribution"]["source_name"], "東松島市例規集")
+            self.assertEqual(manifest["attribution"]["content_current_date"], "令和8年6月26日")
+            # M2: the stored entry records the extraction outcome.
+            self.assertEqual(entry["extraction"], {"status": "stored", "scope": "body_layer", "reason": ""})
 
             stored_text = (root / "laws" / "r122RG00000001" / "source.html").read_text(encoding="utf-8")
-            self.assertEqual(stored_text, text_a)
+            self.assertEqual(stored_text, layer_a)
+            for excluded in ("head-title-marker", "chrome-marker", "toc-marker", "duplicate-marker", "taikei-item", "shoshi-inf"):
+                self.assertNotIn(excluded, stored_text)
             law = json.loads((root / "laws" / "r122RG00000001" / "law.json").read_text(encoding="utf-8"))
             self.assertEqual(law["text_sha256"], entry["text_sha256"])
             self.assertEqual(law["title"], "条例A")
+            # law.json is still parsed from the full page: dates, number,
+            # classification and history all come through at store time.
+            self.assertEqual(law["enacted_date"], "令和7年4月1日")
+            self.assertEqual(law["ordinance_number"], "条例第1号")
+            self.assertEqual(law["classification"], "第1編 総規")
+            self.assertEqual(law["history"], [{"date": "令和7年4月1日", "number": "条例第1号"}])
             for field in data_layer.VOLATILE_FIELDS:
                 self.assertNotIn(field, law)
             self.assertIn("plain_text", law)
@@ -84,7 +115,9 @@ class StoreTest(unittest.TestCase):
             manifest = data_layer.load_manifest(root)
             self.assertEqual(sorted(manifest["laws"]), ["r122RG00000001", "r122RG00000002"])
 
-            manifest = data_layer.store_laws(root, [fetch_for("r122RG00000001", make_page("A", "a改。"))], parser_commit="p1", replace=True)
+            report = data_layer.store_laws(root, [fetch_for("r122RG00000001", make_page("A", "a改。"))], parser_commit="p1", replace=True)
+            self.assertEqual(report, {"stored": ["r122RG00000001"], "failed": []})
+            manifest = data_layer.load_manifest(root)
             self.assertEqual(sorted(manifest["laws"]), ["r122RG00000001"])
             self.assertFalse((root / "laws" / "r122RG00000002").exists())
 
@@ -95,8 +128,122 @@ class StoreTest(unittest.TestCase):
             self.assertTrue(data_layer.remove_law(root, "r122RG00000001"))
             self.assertFalse(data_layer.remove_law(root, "r122RG00000001"))
             self.assertEqual(data_layer.load_manifest(root)["laws"], {})
+            # Single-law store still raises; the batch path records the
+            # invalid id as a per-law failure instead of aborting (M3).
             with self.assertRaises(ValueError):
-                data_layer.store_laws(root, [fetch_for("BAD", make_page("A", "a。"))])
+                data_layer.store_law(root, fetch_for("BAD", make_page("A", "a。")))
+            report = data_layer.store_laws(root, [fetch_for("BAD", make_page("A", "a。"))], parser_commit="p1")
+            self.assertEqual(report["stored"], [])
+            self.assertEqual(report["failed"][0]["id"], "BAD")
+            self.assertIn("invalid law id", report["failed"][0]["reason"])
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_extraction_failure_writes_nothing_for_the_law(self) -> None:
+        cases = (
+            ("primary_missing", "<html><body><p>本文なし</p></body></html>"),
+            (
+                "secondary_missing",
+                '<html><body><div id="primary"><p>第1条　本文。</p></div><!-- /本文 -->'
+                '<div class="tab-area">目次</div></body></html>',
+            ),
+            (
+                "secondary_unbalanced",
+                '<html><body><div id="primary"><p>第1条　本文。</p></div><!-- /本文 -->'
+                '<div class="secondary"><h2 class="heading-lv2A">題</h2></body></html>',
+            ),
+        )
+        for reason, page in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "data"
+                with self.assertRaises(data_layer.BodyLayerExtractionError) as caught:
+                    data_layer.store_law(root, fetch_for("r122RG00000001", page))
+                self.assertEqual(str(caught.exception), f"body_layer_extraction_failed:r122RG00000001:{reason}")
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertIn(reason, data_layer.BODY_LAYER_EXTRACTION_REASONS)
+                self.assertFalse((root / "laws" / "r122RG00000001").exists())
+                self.assertFalse((root / "manifest.json").exists())
+
+    def test_unclosed_secondary_with_wrapper_close_stores_nothing(self) -> None:
+        # F1 review probe shape at the store layer: the secondary's final
+        # </div> is removed and a layout wrapper close balances the depth
+        # scan, so the extent would swallow TOC/shoshi/duplicate regions.
+        # It must fail named secondary_unbalanced and store nothing.
+        page = make_page("A", "a。")
+        page = page.replace("<body>", '<body><div id="layout-wrapper">', 1)
+        page = page.replace('</p></div></div><div class="tab-area">', '</p></div><div class="tab-area">', 1)
+        page = page.replace("</body></html>", "</div></body></html>", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            with self.assertRaises(data_layer.BodyLayerExtractionError) as caught:
+                data_layer.store_law(root, fetch_for("r122RG00000001", page))
+            self.assertEqual(caught.exception.reason, "secondary_unbalanced")
+            self.assertFalse((root / "laws" / "r122RG00000001").exists())
+            self.assertFalse((root / "manifest.json").exists())
+
+    def test_batch_probe_i_fresh_root_ok_then_bad_stays_consistent(self) -> None:
+        # Review probe I shape: fresh root, [ok, bad].
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            good = make_page("A", "a。")
+            bad = "<html><body><p>本文なし</p></body></html>"
+            report = data_layer.store_laws(
+                root,
+                [fetch_for("r122RG00000001", good), fetch_for("r122RG00000002", bad)],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["failed"], [{"id": "r122RG00000002", "reason": "primary_missing"}])
+            self.assertIn(report["failed"][0]["reason"], data_layer.BODY_LAYER_EXTRACTION_REASONS)
+            self.assertEqual(data_layer.validate_data(root), [])
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), ["r122RG00000001"])
+            self.assertTrue((root / "laws" / "r122RG00000001" / "law.json").exists())
+            self.assertFalse((root / "laws" / "r122RG00000002").exists())
+
+    def test_batch_probe_j_existing_data_changed_ok_then_bad_stays_consistent(self) -> None:
+        # Review probe J shape: existing data, [changed-ok, bad].
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_laws(root, [fetch_for("r122RG00000001", make_page("A", "a。"))], parser_commit="p1")
+            changed = make_page("A", "a改。")
+            bad = "<html><body><p>本文なし</p></body></html>"
+            report = data_layer.store_laws(
+                root,
+                [fetch_for("r122RG00000001", changed), fetch_for("r122RG00000002", bad)],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["failed"], [{"id": "r122RG00000002", "reason": "primary_missing"}])
+            self.assertEqual(data_layer.validate_data(root), [])
+            # No manifest<->file mismatch: entry hashes match the new files.
+            entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            directory = root / "laws" / "r122RG00000001"
+            self.assertEqual(entry["source_sha256"], hashlib.sha256((directory / "source.html").read_bytes()).hexdigest())
+            law = json.loads((directory / "law.json").read_text(encoding="utf-8"))
+            self.assertEqual(entry["text_sha256"], law["text_sha256"])
+            self.assertIn("a改。", law["plain_text"])
+            self.assertFalse((root / "laws" / "r122RG00000002").exists())
+
+    def test_batch_replace_with_failure_prunes_stale_laws_and_stays_consistent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_laws(
+                root,
+                [fetch_for("r122RG00000001", make_page("A", "a。")), fetch_for("r122RG00000002", make_page("B", "b。"))],
+                parser_commit="p1",
+            )
+            bad = "<html><body><p>本文なし</p></body></html>"
+            report = data_layer.store_laws(
+                root,
+                [fetch_for("r122RG00000001", make_page("A", "a改。")), fetch_for("r122RG00000003", bad)],
+                parser_commit="p1",
+                replace=True,
+            )
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["failed"], [{"id": "r122RG00000003", "reason": "primary_missing"}])
+            self.assertEqual(data_layer.validate_data(root), [])
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), ["r122RG00000001"])
+            self.assertFalse((root / "laws" / "r122RG00000002").exists())
+            self.assertFalse((root / "laws" / "r122RG00000003").exists())
 
 
 class DiffTest(unittest.TestCase):
@@ -230,6 +377,110 @@ class ValidateTest(unittest.TestCase):
             same = data_layer.validate_data(root, previous_count=2)
             self.assertFalse(any(p.startswith("count_drop") for p in same), same)
 
+    def test_fetch_recorded_fields_presence_and_shape_are_checked(self) -> None:
+        variants = (
+            ("missing_classification", lambda law: law.pop("classification"), "fetch_recorded_field_missing:r122RG00000001:classification"),
+            ("bad_classification_type", lambda law: law.update(classification=123), "bad_classification_type:r122RG00000001"),
+            ("missing_history", lambda law: law.pop("history"), "fetch_recorded_field_missing:r122RG00000001:history"),
+            ("bad_history_type", lambda law: law.update(history="notalist"), "bad_history_type:r122RG00000001"),
+            ("bad_history_entry", lambda law: law.update(history=["notadict"]), "bad_history_entry:r122RG00000001"),
+            (
+                "bad_history_row",
+                lambda law: law.update(history=[{"date": "bad-date", "number": "bad-number"}]),
+                "bad_history_row:r122RG00000001:bad-date:bad-number",
+            ),
+        )
+        for label, mutate, expected in variants:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = self.populated(Path(tmp) / "data")
+                law_path = root / "laws" / "r122RG00000001" / "law.json"
+                law = json.loads(law_path.read_text(encoding="utf-8"))
+                mutate(law)
+                law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+                self.assertIn(expected, data_layer.validate_data(root))
+
+    def test_missing_attribution_is_flagged_on_new_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            manifest = data_layer.load_manifest(root)
+            del manifest["attribution"]
+            # Write the manifest file directly: save_manifest would restore it.
+            (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("missing_attribution", data_layer.validate_data(root))
+
+    def test_attribution_keys_required_and_string_typed(self) -> None:
+        required = ("source_name", "source_url", "copyright_note", "authoritative_text_note", "processing_note")
+        for key in required:
+            with self.subTest(missing=key), tempfile.TemporaryDirectory() as tmp:
+                root = self.populated(Path(tmp) / "data")
+                manifest = data_layer.load_manifest(root)
+                del manifest["attribution"][key]
+                (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                self.assertIn(f"missing_attribution_field:{key}", data_layer.validate_data(root))
+            with self.subTest(bad_type=key), tempfile.TemporaryDirectory() as tmp:
+                root = self.populated(Path(tmp) / "data")
+                manifest = data_layer.load_manifest(root)
+                manifest["attribution"][key] = 123
+                (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                self.assertIn(f"bad_attribution_field_type:{key}", data_layer.validate_data(root))
+        # content_current_date: optional (string-typed when present) only
+        # while the header date is unknown; required once the header date
+        # is known (F2). populated() stores without a header date, so
+        # absence is clean here and a mistyped value is still flagged.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            manifest = data_layer.load_manifest(root)
+            self.assertNotIn("content_current_date", manifest["attribution"])
+            self.assertEqual(manifest["generated_from"]["content_current_date"], "")
+            self.assertEqual(data_layer.validate_data(root), [])
+            manifest["attribution"]["content_current_date"] = 123
+            (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("bad_attribution_field_type:content_current_date", data_layer.validate_data(root))
+        # Same absence with a known header date is now flagged; supplying
+        # the string restores a clean validation.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            manifest = data_layer.load_manifest(root)
+            manifest["generated_from"]["content_current_date"] = "令和8年6月26日"
+            self.assertNotIn("content_current_date", manifest["attribution"])
+            (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("missing_attribution_field:content_current_date", data_layer.validate_data(root))
+            manifest["attribution"]["content_current_date"] = "令和8年6月26日"
+            (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_empty_attribution_notes_are_flagged(self) -> None:
+        # F2: the three note fields must be non-empty strings, like
+        # source_name/source_url already were.
+        for key in ("copyright_note", "authoritative_text_note", "processing_note"):
+            with self.subTest(empty=key), tempfile.TemporaryDirectory() as tmp:
+                root = self.populated(Path(tmp) / "data")
+                manifest = data_layer.load_manifest(root)
+                manifest["attribution"][key] = ""
+                (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                self.assertIn(f"bad_attribution_{key}", data_layer.validate_data(root))
+
+    def test_deleting_content_current_date_with_known_header_date_is_flagged(self) -> None:
+        # F2: store with a known header date (attribution carries the
+        # date), then delete the attribution key only -> flagged. The
+        # same deletion with an unknown header date validates clean
+        # (covered in test_attribution_keys_required_and_string_typed).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_laws(
+                root,
+                [fetch_for("r122RG00000001", make_page("A", "a。"))],
+                parser_commit="p1",
+                content_current_date="令和8年6月26日",
+            )
+            manifest = data_layer.load_manifest(root)
+            self.assertEqual(manifest["generated_from"]["content_current_date"], "令和8年6月26日")
+            self.assertEqual(manifest["attribution"]["content_current_date"], "令和8年6月26日")
+            self.assertEqual(data_layer.validate_data(root), [])
+            del manifest["attribution"]["content_current_date"]
+            (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("missing_attribution_field:content_current_date", data_layer.validate_data(root))
+
 
 class ReparseTest(unittest.TestCase):
     def populated(self, root: Path) -> Path:
@@ -295,6 +546,93 @@ class ReparseTest(unittest.TestCase):
             self.assertEqual(json.loads(law_path.read_text(encoding="utf-8"))["title"], "A")
             self.assertEqual(data_layer.load_manifest(root)["parser_commit"], "p2")
 
+    def test_reparse_of_stored_layer_carries_over_fetch_recorded_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            law_path = root / "laws" / "r122RG00000001" / "law.json"
+            stored = json.loads(law_path.read_text(encoding="utf-8"))
+            self.assertEqual(stored["classification"], "第1編 総規")
+            self.assertEqual(stored["history"], [{"date": "令和7年4月1日", "number": "条例第1号"}])
+            # The stored layer re-parses to the same body-derived fields;
+            # classification/history ("" / [] from the layer) are excluded
+            # from comparison, so the clean corpus reports no change.
+            report = data_layer.reparse_data(root)
+            self.assertEqual(report["summary"]["changed"], 0)
+            self.assertEqual(report["summary"]["errors"], 0)
+            report = data_layer.reparse_data(root, parser_commit="p2", apply=True)
+            self.assertTrue(report["applied"])
+            after = json.loads(law_path.read_text(encoding="utf-8"))
+            self.assertEqual(after["classification"], "第1編 総規")
+            self.assertEqual(after["history"], [{"date": "令和7年4月1日", "number": "条例第1号"}])
+
+    def test_apparatus_dependent_history_warning_survives_reparse_and_apply(self) -> None:
+        # M1: history_table_empty_or_unrecognized comes from the unstored
+        # shoshi region, so layer re-parse can never reproduce it. The
+        # stored law must re-parse unchanged and --apply must never drop
+        # the recorded warning; a real body edit still reports changed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            page = make_page("A", "a。").replace(
+                "<td>令和7年4月1日</td><td>条例第1号</td>", "<td>不明</td><td>不明</td>"
+            )
+            data_layer.store_laws(root, [fetch_for("r122RG00000001", page)], parser_commit="p1")
+            law_path = root / "laws" / "r122RG00000001" / "law.json"
+            stored = json.loads(law_path.read_text(encoding="utf-8"))
+            self.assertIn("history_table_empty_or_unrecognized", stored["parse_warnings"])
+            self.assertIn(
+                "history_table_empty_or_unrecognized",
+                data_layer.APPARATUS_DEPENDENT_WARNINGS,
+            )
+
+            report = data_layer.reparse_data(root)
+            self.assertEqual(report["summary"]["changed"], 0)
+            self.assertEqual(report["summary"]["informational_removed"], 0)
+            self.assertEqual(report["laws"]["r122RG00000001"]["removed_warnings"], [])
+            self.assertEqual(report["laws"]["r122RG00000001"]["added_warnings"], [])
+            self.assertEqual(data_layer.validate_data(root), [])
+
+            report = data_layer.reparse_data(root, parser_commit="p2", apply=True)
+            self.assertTrue(report["applied"])
+            law = json.loads(law_path.read_text(encoding="utf-8"))
+            self.assertIn("history_table_empty_or_unrecognized", law["parse_warnings"])
+            entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            self.assertIn("history_table_empty_or_unrecognized", entry["parse_warnings"])
+
+            # A body edit inside the layer still reports changed, and the
+            # apparatus warning is carried over on apply.
+            source_path = root / "laws" / "r122RG00000001" / "source.html"
+            layer = source_path.read_text(encoding="utf-8")
+            source_path.write_text(layer.replace("第1条　a。", "第1条　改めた本文。"), encoding="utf-8")
+            report = data_layer.reparse_data(root)
+            self.assertEqual(report["summary"]["changed"], 1)
+            report = data_layer.reparse_data(root, parser_commit="p3", apply=True)
+            self.assertTrue(report["applied"])
+            law = json.loads(law_path.read_text(encoding="utf-8"))
+            self.assertIn("改めた本文。", law["plain_text"])
+            self.assertIn("history_table_empty_or_unrecognized", law["parse_warnings"])
+            entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            self.assertIn("history_table_empty_or_unrecognized", entry["parse_warnings"])
+
+    def test_reparse_detects_body_text_edit_inside_layer_and_keeps_recorded_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            source_path = root / "laws" / "r122RG00000001" / "source.html"
+            layer = source_path.read_text(encoding="utf-8")
+            self.assertIn("a。", layer)
+            source_path.write_text(layer.replace("第1条　a。", "第1条　改めた本文。"), encoding="utf-8")
+
+            report = data_layer.reparse_data(root)
+            self.assertEqual(report["summary"]["changed"], 1)
+
+            report = data_layer.reparse_data(root, parser_commit="p2", apply=True)
+            self.assertTrue(report["applied"])
+            law = json.loads((root / "laws" / "r122RG00000001" / "law.json").read_text(encoding="utf-8"))
+            self.assertIn("改めた本文。", law["plain_text"])
+            # Even with a real body change applied, fetch-recorded fields
+            # are carried over, never wiped by the layer re-parse.
+            self.assertEqual(law["classification"], "第1編 総規")
+            self.assertEqual(law["history"], [{"date": "令和7年4月1日", "number": "条例第1号"}])
+
     def _reparse_with_injected_warning(self, root: Path, warning: str, **kw) -> dict:
         original = data_layer.parse_honbun
 
@@ -346,6 +684,29 @@ class CliTest(unittest.TestCase):
             old_manifest.write_text((root / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
             data_layer.remove_law(root, "r122RG00000002")
             self.assertEqual(data_layer.main(["diff", "--old-manifest", str(old_manifest), "--new-manifest", str(root / "manifest.json")]), 0)
+
+    def test_store_cli_surfaces_batch_report_and_fails_on_partial_failure(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "data"
+            fetches = [
+                fetch_for("r122RG00000001", make_page("A", "a。"), title="A"),
+                fetch_for("r122RG00000002", "<html><body><p>本文なし</p></body></html>", title="B"),
+            ]
+            input_path = base / "fetches.json"
+            input_path.write_text(json.dumps(fetches, ensure_ascii=False), encoding="utf-8")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+                code = data_layer.main(["store", "--data-root", str(root), "--input", str(input_path), "--parser-commit", "p1"])
+            self.assertNotEqual(code, 0)
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["failed"], [{"id": "r122RG00000002", "reason": "primary_missing"}])
+            # The good law is stored and the tree still validates.
+            self.assertEqual(data_layer.validate_data(root), [])
 
 
 VOLATILE_NORMALIZED = {"fetched_at_utc", "generated_at_utc", "data_version", "menu_sha256", "content_current_date", "commit_sha"}
@@ -446,6 +807,25 @@ class FromDataBuilderTest(unittest.TestCase):
             code, data_out = self.run_from_data_build(base, data_root)
             self.assertEqual(code, 0)
             self.assertEqual(snapshot_api(fetch_out), snapshot_api(data_out))
+
+    def test_meta_attribution_present_in_both_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pages, status_laws, fetches = self.fixture_corpus(base)
+            fetch_out = self.run_fetch_build(base, pages, status_laws)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1", menu_sha256="menuhash", content_current_date="令和8年6月26日")
+            code, data_out = self.run_from_data_build(base, data_root)
+            self.assertEqual(code, 0)
+            fetch_meta = json.loads((fetch_out / "api" / "meta.json").read_text(encoding="utf-8"))
+            data_meta = json.loads((data_out / "api" / "meta.json").read_text(encoding="utf-8"))
+            for meta in (fetch_meta, data_meta):
+                attribution = meta["attribution"]
+                self.assertEqual(attribution["source_name"], "東松島市例規集")
+                self.assertEqual(attribution["source_url"], "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_menu.html")
+                self.assertIn("著作権法第13条", attribution["copyright_note"])
+                self.assertIn("加工して作成", attribution["processing_note"])
+            self.assertEqual(fetch_meta["attribution"], data_meta["attribution"])
 
     def test_from_data_refuses_inconsistent_stored_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
