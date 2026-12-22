@@ -316,6 +316,8 @@ def validate_data(
         problems.append(f"unsupported_schema_version:{manifest.get('schema_version')!r}")
     if "parser_commit" not in manifest:
         problems.append("missing_parser_commit")
+    elif not str(manifest.get("parser_commit") or "").strip():
+        problems.append("empty_parser_commit")
     entries: dict[str, Any] = manifest.get("laws") or {}
     if not isinstance(entries, dict):
         return problems + ["bad_laws_type"]
@@ -331,8 +333,15 @@ def validate_data(
 
     for law_id in sorted(entries):
         entry = entries[law_id] or {}
+        if not isinstance(entry, dict):
+            problems.append(f"bad_manifest_entry:{law_id}")
+            entry = {}
         if not SAFE_ID_RE.match(law_id):
             problems.append(f"invalid_law_id:{law_id}")
+        if not str(entry.get("wire_sha256") or "").strip():
+            problems.append(f"empty_wire_sha256:{law_id}")
+        if not str(entry.get("fetched_at") or "").strip():
+            problems.append(f"empty_fetched_at:{law_id}")
         directory = law_dir(root, law_id)
         source_path = directory / "source.html"
         if not source_path.exists():
@@ -444,14 +453,19 @@ def reparse_data(data_root: Path, *, parser_commit: str = "", apply: bool = Fals
             summary["errors"] += 1
             continue
         text = source_path.read_bytes().decode("utf-8", errors="replace")
-        reparsed = canonical_law(
-            parse_honbun(
-                text,
-                law_id=law_id,
-                source_url=str(entry.get("source_url") or ""),
-                index_title=str(entry.get("index_title") or ""),
+        try:
+            reparsed = canonical_law(
+                parse_honbun(
+                    text,
+                    law_id=law_id,
+                    source_url=str(entry.get("source_url") or ""),
+                    index_title=str(entry.get("index_title") or ""),
+                )
             )
-        )
+        except Exception as exc:
+            laws[law_id] = {"changed": False, "error": f"parse_error:{exc!r}"}
+            summary["errors"] += 1
+            continue
         changed = reparsed != stored
         added, removed = _warning_delta(
             list(stored.get("parse_warnings") or []), list(reparsed.get("parse_warnings") or [])
