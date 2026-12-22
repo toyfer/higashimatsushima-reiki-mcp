@@ -73,8 +73,13 @@ function fnv1a32(value) {
 
 function extractBigrams(value) {
   const compact = String(value || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  // Codepoint pairs, matching Python text_bigrams() and the Worker (#126):
+  // slicing by UTF-16 unit would split surrogate pairs and build postings
+  // the fixed Worker query grams can never match.
+  const chars = Array.from(compact);
+  if (chars.length < 2) return chars.length ? [compact] : [];
   const out = [];
-  for (let i = 0; i < compact.length - 1; i += 1) out.push(compact.slice(i, i + 2));
+  for (let i = 0; i < chars.length - 1; i += 1) out.push(chars[i] + chars[i + 1]);
   return out;
 }
 

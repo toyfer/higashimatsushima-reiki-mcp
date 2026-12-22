@@ -217,6 +217,16 @@ class PostingBuildTest(unittest.TestCase):
     def test_bigrams_normalize_fullwidth_digits(self):
         self.assertIn("60", text_bigrams("６００万円"))
 
+    def test_unicode_bigram_fixture_matches_shared_worker_fixture(self):
+        # Identical fixture copy lives in worker/test/fixtures/; the Worker
+        # test asserts the same expected_bigrams from the JS side (#126).
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "unicode-bigrams.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertTrue(fixture["cases"])
+        for case in fixture["cases"]:
+            with self.subTest(input=case["input"]):
+                self.assertEqual(text_bigrams(case["input"]), case["expected_bigrams"])
+
     def test_chunks_split_across_shards_when_exceeding_shard_size(self):
         total = search_index.CHUNK_SHARD_SIZE + 5
         laws = [

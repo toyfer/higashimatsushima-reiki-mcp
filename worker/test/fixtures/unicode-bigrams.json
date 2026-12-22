@@ -1,0 +1,80 @@
+{
+  "comment": "Shared Worker/Python bigram fixture for issue #126. expected_bigrams are Python search_index.text_bigrams() output (codepoint pairs). Identical copies live in tests/fixtures/ and worker/test/fixtures/.",
+  "cases": [
+    {
+      "input": "𠮷町",
+      "expected_bigrams": [
+        "𠮷町"
+      ]
+    },
+    {
+      "input": "𠮟文",
+      "expected_bigrams": [
+        "𠮟文"
+      ]
+    },
+    {
+      "input": "町田市",
+      "expected_bigrams": [
+        "町田",
+        "田市"
+      ]
+    },
+    {
+      "input": "東松島市",
+      "expected_bigrams": [
+        "東松",
+        "松島",
+        "島市"
+      ]
+    },
+    {
+      "input": "㍻元年",
+      "expected_bigrams": [
+        "平成",
+        "成元",
+        "元年"
+      ]
+    },
+    {
+      "input": "６００万円",
+      "expected_bigrams": [
+        "60",
+        "00",
+        "0万",
+        "万円"
+      ]
+    },
+    {
+      "input": "第１２３条",
+      "expected_bigrams": [
+        "第1",
+        "12",
+        "23",
+        "3条"
+      ]
+    },
+    {
+      "input": "あ𠮷町b",
+      "expected_bigrams": [
+        "あ𠮷",
+        "𠮷町",
+        "町b"
+      ]
+    },
+    {
+      "input": "𠮷町𠮟文",
+      "expected_bigrams": [
+        "𠮷町",
+        "町𠮟",
+        "𠮟文"
+      ]
+    },
+    {
+      "input": "𠮷",
+      "expected_bigrams": [
+        "𠮷"
+      ]
+    }
+  ]
+}
