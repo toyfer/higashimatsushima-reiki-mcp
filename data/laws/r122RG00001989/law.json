@@ -1,0 +1,70 @@
+{
+  "id": "r122RG00001989",
+  "title": "東松島市監査委員情報セキュリティポリシー",
+  "index_title": "東松島市監査委員情報セキュリティポリシー",
+  "enacted_date": "令和8年3月18日",
+  "ordinance_number": "監査委員訓令甲第1号",
+  "effective_note": "(令和8年4月1日施行)",
+  "classification": "第3編 執行機関/第3章 監査委員",
+  "source_url": "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00001989.html",
+  "preamble": [],
+  "body_text": "",
+  "articles": [
+    {
+      "number": 1,
+      "branch": null,
+      "label": "第1条",
+      "heading": "(趣旨)",
+      "chapter": "",
+      "chapter_title": "",
+      "section": "",
+      "section_title": "",
+      "paragraphs": [
+        {
+          "number": 1,
+          "text": "この訓令は、監査委員が保有する情報資産の機密性、完全性及び可用性を維持するため、監査委員が実施する情報セキュリティ対策について必要な事項を定めるものとする。",
+          "items": []
+        }
+      ],
+      "text": "第1条 この訓令は、監査委員が保有する情報資産の機密性、完全性及び可用性を維持するため、監査委員が実施する情報セキュリティ対策について必要な事項を定めるものとする。"
+    },
+    {
+      "number": 2,
+      "branch": null,
+      "label": "第2条",
+      "heading": "(市長部局の例)",
+      "chapter": "",
+      "chapter_title": "",
+      "section": "",
+      "section_title": "",
+      "paragraphs": [
+        {
+          "number": 1,
+          "text": "情報セキュリティポリシーについては、東松島市情報セキュリティポリシー(令和8年東松島市訓令甲第8号)の例による。",
+          "items": []
+        }
+      ],
+      "text": "第2条 情報セキュリティポリシーについては、東松島市情報セキュリティポリシー(令和8年東松島市訓令甲第8号)の例による。"
+    }
+  ],
+  "article_count": 2,
+  "supplements": [
+    "附則\nこの訓令は、令和8年4月1日から施行する。"
+  ],
+  "appendix_tables": [],
+  "appendix_table_rows": [],
+  "appendix_styles": [],
+  "chapters": [],
+  "deleted_headings": [],
+  "resources": [],
+  "appendix_table_resource_index": [],
+  "history": [
+    {
+      "date": "令和8年3月18日",
+      "number": "監査委員訓令甲第1号"
+    }
+  ],
+  "plain_text": "○東松島市監査委員情報セキュリティポリシー\n令和8年3月18日\n監査委員訓令甲第1号\n(趣旨)\n第1条 この訓令は、監査委員が保有する情報資産の機密性、完全性及び可用性を維持するため、監査委員が実施する情報セキュリティ対策について必要な事項を定めるものとする。\n(市長部局の例)\n第2条 情報セキュリティポリシーについては、東松島市情報セキュリティポリシー(令和8年東松島市訓令甲第8号)の例による。\n附則\nこの訓令は、令和8年4月1日から施行する。",
+  "text_sha256": "fe5d3d648beeb0e5b7501f2f7c0746cb97a37e23b9d834e8f1528c3dcf5a5daf",
+  "parse_warnings": []
+}

@@ -1,0 +1,98 @@
+{
+  "id": "r122RG00000245",
+  "title": "東松島市消防団の設置に関する条例",
+  "index_title": "東松島市消防団の設置に関する条例",
+  "enacted_date": "平成17年4月1日",
+  "ordinance_number": "条例第155号",
+  "effective_note": "(平成23年2月23日施行)",
+  "classification": "第11編 消防",
+  "source_url": "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00000245.html",
+  "preamble": [],
+  "body_text": "",
+  "articles": [
+    {
+      "number": 1,
+      "branch": null,
+      "label": "第1条",
+      "heading": "(趣旨)",
+      "chapter": "",
+      "chapter_title": "",
+      "section": "",
+      "section_title": "",
+      "paragraphs": [
+        {
+          "number": 1,
+          "text": "この条例は、消防組織法(昭和22年法律第226号)第18条第1項の規定に基づき、消防団の設置に関し必要な事項を定めるものとする。",
+          "items": []
+        }
+      ],
+      "text": "第1条 この条例は、消防組織法(昭和22年法律第226号)第18条第1項の規定に基づき、消防団の設置に関し必要な事項を定めるものとする。"
+    },
+    {
+      "number": 2,
+      "branch": null,
+      "label": "第2条",
+      "heading": "(消防団の設置及び名称)",
+      "chapter": "",
+      "chapter_title": "",
+      "section": "",
+      "section_title": "",
+      "paragraphs": [
+        {
+          "number": 1,
+          "text": "本市に消防団を置く。",
+          "items": []
+        },
+        {
+          "number": 2,
+          "text": "消防団の名称は、東松島市消防団としその管割区域は、市内の全域とする。",
+          "items": []
+        }
+      ],
+      "text": "第2条 本市に消防団を置く。\n2 消防団の名称は、東松島市消防団としその管割区域は、市内の全域とする。"
+    },
+    {
+      "number": 3,
+      "branch": null,
+      "label": "第3条",
+      "heading": "(委任)",
+      "chapter": "",
+      "chapter_title": "",
+      "section": "",
+      "section_title": "",
+      "paragraphs": [
+        {
+          "number": 1,
+          "text": "この条例に定めるもののほか、消防団の組織及び運営等に関し必要な事項は、規則で定める。",
+          "items": []
+        }
+      ],
+      "text": "第3条 この条例に定めるもののほか、消防団の組織及び運営等に関し必要な事項は、規則で定める。"
+    }
+  ],
+  "article_count": 3,
+  "supplements": [
+    "附則\nこの条例は、平成17年4月1日から施行する。",
+    "附則(平成23年2月23日条例第7号)\nこの条例は、公布の日から施行する。"
+  ],
+  "appendix_tables": [],
+  "appendix_table_rows": [],
+  "appendix_styles": [],
+  "chapters": [],
+  "deleted_headings": [],
+  "resources": [],
+  "appendix_table_resource_index": [],
+  "history": [
+    {
+      "date": "平成17年4月1日",
+      "number": "条例第155号"
+    },
+    {
+      "date": "平成23年2月23日",
+      "number": "条例第7号"
+    }
+  ],
+  "plain_text": "○東松島市消防団の設置に関する条例\n平成17年4月1日\n条例第155号\n(趣旨)\n第1条 この条例は、消防組織法(昭和22年法律第226号)第18条第1項の規定に基づき、消防団の設置に関し必要な事項を定めるものとする。\n(消防団の設置及び名称)\n第2条 本市に消防団を置く。\n2 消防団の名称は、東松島市消防団としその管割区域は、市内の全域とする。\n(委任)\n第3条 この条例に定めるもののほか、消防団の組織及び運営等に関し必要な事項は、規則で定める。\n附則\nこの条例は、平成17年4月1日から施行する。\n附則(平成23年2月23日条例第7号)\nこの条例は、公布の日から施行する。",
+  "text_sha256": "2bf1bb4e5bffab48ad80287694985405990cd5a31c9e9181b896e1aeb6042061",
+  "parse_warnings": []
+}
