@@ -155,6 +155,32 @@ def _resource_at(law: dict[str, Any], position: int, label: str = "") -> dict[st
     return None
 
 
+def _figure_count_at(law: dict[str, Any], resource: dict[str, Any] | None) -> int:
+    """Count figure panels of one appendix from the resources list.
+
+    The parser emits one resource entry per figure_frame image, all sharing
+    the appendix heading as label, with an empty href and a ``word/`` image.
+    Counting same-label entries therefore recovers the panel count without a
+    new field; laws published before multi-figure support have one entry and
+    count as 1, exactly the legacy single-caption allowance.
+    """
+    if not isinstance(resource, dict):
+        return 1
+    label = str(resource.get("label") or "")
+    if not label:
+        return 1
+    count = 0
+    for item in law.get("resources") or []:
+        if not isinstance(item, dict) or str(item.get("label") or "") != label:
+            continue
+        if str(item.get("href") or "").strip():
+            continue
+        if not str(item.get("image_url") or "").strip().startswith("word/"):
+            continue
+        count += 1
+    return max(count, 1)
+
+
 def chunk_law(law: dict[str, Any]) -> list[dict[str, Any]]:
     law_id = str(law.get("id") or "")
     title = str(law.get("title") or "")
@@ -234,7 +260,7 @@ def chunk_law(law: dict[str, Any]) -> list[dict[str, Any]]:
         # Appendix tables that only have a downloadable RTF/PNG are not
         # complete text: flag the chunk itself so the Worker can surface
         # content_status=external_resource_only per result (issue #65).
-        external_only = is_external_resource_only(raw_body, resource, True)
+        external_only = is_external_resource_only(raw_body, resource, True, _figure_count_at(law, resource))
         content_status = "external_resource_only" if external_only else "complete"
         attached_resource = resource if external_only else None
         collapsed_lines = [_collapse(line) for line in lines if _collapse(line)]

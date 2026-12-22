@@ -522,6 +522,60 @@ test("figure-only appendix is external_resource_only with resolved image URL; st
   }
 });
 
+test("multi-panel figure appendix: get_unit keeps singular first resource, get_toc lists all panels", async () => {
+  const panel = (seq, imageNumber) => ({
+    label: "別表第2(第11条関係)(投票所の配置図)",
+    kind: "appendix",
+    table_number: 2,
+    table_branch: 0,
+    seq,
+    href: "",
+    image_url: `word/r122IG000000${imageNumber}.jpg`,
+  });
+  const figureLaw = {
+    ...SAMPLE_LAW,
+    id: "r122RG00000289",
+    source_url: "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00000289.html",
+    appendix_tables: [
+      "別表第2(第11条関係)(投票所の配置図)\nその1 選挙が1つの場合\nその2 選挙が2つで投票箱を1つ設けた場合\nその3 選挙が2つで投票箱を2つ設けた場合",
+    ],
+    resources: [panel(1, 69), panel(2, 70), panel(3, 71)],
+    appendix_table_resource_index: [0],
+  };
+  const { impl } = pagesRouter({ "/api/laws/r122RG00000289.json": figureLaw });
+  const restore = mockFetch(impl);
+  try {
+    const unit = toolText(await callTool("get_unit", { law_id: figureLaw.id, kind: "appendix_table", n: 1 }));
+    assert.equal(unit.content_status, "external_resource_only");
+    assert.equal(unit.resource.image_url, "word/r122IG00000069.jpg");
+    assert.equal(
+      unit.resource.image_full_url,
+      "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/word/r122IG00000069.jpg"
+    );
+
+    // All panels remain retrievable through the existing resources list.
+    const toc = toolText(await callTool("get_toc", { law_id: figureLaw.id }));
+    assert.deepEqual(
+      toc.resources.map((r) => r.image_url),
+      ["word/r122IG00000069.jpg", "word/r122IG00000070.jpg", "word/r122IG00000071.jpg"]
+    );
+    assert.equal(
+      toc.resources[2].image_full_url,
+      "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/word/r122IG00000071.jpg"
+    );
+
+    // lawUnits() search path applies the same per-panel caption allowance.
+    const hit = toolText(
+      await callTool("search_laws_by_content", { query: "投票箱を2つ設けた場合", law_id: figureLaw.id })
+    );
+    assert.equal(hit.results[0].kind, "appendix_table");
+    assert.equal(hit.results[0].content_status, "external_resource_only");
+    assert.equal(hit.results[0].resource.image_url, "word/r122IG00000069.jpg");
+  } finally {
+    restore();
+  }
+});
+
 test("get_article truncates a long available_labels list and points to get_toc (#115)", async () => {
   const many = {
     ...SAMPLE_LAW,

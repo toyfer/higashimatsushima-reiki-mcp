@@ -803,16 +803,75 @@ class FigureAppendixTest(unittest.TestCase):
         self.assertIn("対象区域は、次の図のとおりとする。", article["text"])
         self.assertIn("前項の図は、市役所に備え置く。", article["text"])
 
-    def test_multiple_figures_in_one_appendix_first_wins_and_rest_warn(self) -> None:
+    def test_multiple_figures_in_one_appendix_all_become_resources(self) -> None:
         second = (
             '<div><div class="eline"><div class="figure_frame cm">'
             '<p><img src="word/r122IG00000999.jpg" alt="画像2"/></p></div></div></div>'
         )
         law = self.parse_variant(self.FIGURE_LINE, self.FIGURE_LINE + "\n" + second)
-        self.assertEqual(len(law["resources"]), 1)
-        self.assertEqual(law["resources"][0]["image_url"], "word/r122IG00000126.jpg")
+        self.assertEqual(len(law["resources"]), 2)
+        self.assertEqual(
+            [r["image_url"] for r in law["resources"]],
+            ["word/r122IG00000126.jpg", "word/r122IG00000999.jpg"],
+        )
+        self.assertEqual([r["label"] for r in law["resources"]], ["別表第2(第20条関係)"] * 2)
+        self.assertLess(law["resources"][0]["seq"], law["resources"][1]["seq"])
+        # The map contract is unchanged: it points at the first panel.
         self.assertEqual(law["appendix_table_resource_index"], [None, 0])
-        self.assertIn("figure_image_unattached:word/r122IG00000999.jpg", law["parse_warnings"])
+        self.assertFalse(any(w.startswith("figure_image_unattached:") for w in law["parse_warnings"]))
+        self.assertFalse(any(w.startswith("figure_") for w in law["parse_warnings"]))
+
+    def test_multi_panel_appendices_like_r122rg00000289(self) -> None:
+        law = parse_honbun(
+            self.load_fixture("figure_multi_appendix_law.html"),
+            law_id="r122RG00000289",
+            source_url=self.SOURCE_URL,
+        )
+        self.assertEqual(len(law["appendix_tables"]), 2)
+        self.assertTrue(law["appendix_tables"][0].startswith("別表第2(第11条関係)(投票所の配置図)"))
+        self.assertTrue(law["appendix_tables"][1].startswith("別表第3(第37条関係)(選挙会場の配置)"))
+        self.assertEqual(len(law["resources"]), 6)
+        self.assertEqual(
+            [r["image_url"] for r in law["resources"]],
+            [
+                "word/r122IG00000069.jpg",
+                "word/r122IG00000070.jpg",
+                "word/r122IG00000071.jpg",
+                "word/r122IG00000072.jpg",
+                "word/r122IG00000073.jpg",
+                "word/r122IG00000074.jpg",
+            ],
+        )
+        self.assertEqual([r["table_number"] for r in law["resources"]], [2, 2, 2, 3, 3, 3])
+        self.assertEqual(law["appendix_table_resource_index"], [0, 3])
+        self.assertFalse(any(w.startswith("figure_") for w in law["parse_warnings"]))
+        self.assertTrue(any(w.startswith("external_resource_only:別表第2") for w in law["parse_warnings"]))
+        self.assertTrue(any(w.startswith("external_resource_only:別表第3") for w in law["parse_warnings"]))
+
+    def test_extra_caption_beyond_figure_count_stays_unverified(self) -> None:
+        # Two figures but three caption lines, all before the figures: the
+        # extra line cannot be a per-figure caption, and no body text follows
+        # the figures, so the unverified warning must still fire.
+        second = (
+            '<div><div class="eline"><div class="figure_frame cm">'
+            '<p><img src="word/r122IG00000999.jpg" alt="画像2"/></p></div></div></div>'
+        )
+        extra = '<div><div class="eline"><p><span>補足説明の行である。</span></p></div></div>'
+        law = self.parse_variant(
+            self.FIGURE_LINE,
+            extra + "\n" + extra.replace("補足説明の行である。", "もう1行の補足である。") + "\n" + self.FIGURE_LINE + "\n" + second,
+        )
+        self.assertEqual(len(law["resources"]), 2)
+        self.assertIn("figure_caption_lines_unverified:別表第2(第20条関係)", law["parse_warnings"])
+
+    def test_figure_inside_prose_appendix_is_complete_without_warning(self) -> None:
+        # r122RG00000758 別紙 shape: substantive prose lines follow the figure,
+        # which verifies the appendix is not a caption-only figure table.
+        extra = '<div><div class="eline"><p><span>本文の続きの行である。</span></p></div></div>'
+        law = self.parse_variant(self.FIGURE_LINE, self.FIGURE_LINE + "\n" + extra + "\n" + extra)
+        self.assertEqual(law["appendix_table_resource_index"], [None, 0])
+        self.assertFalse(any(w.startswith("figure_") for w in law["parse_warnings"]))
+        self.assertFalse(any(w.startswith("external_resource_only") for w in law["parse_warnings"]))
 
     def test_unresolved_figure_src_warns_and_creates_no_resource(self) -> None:
         for src, expected in (
@@ -857,3 +916,9 @@ class FigureAppendixTest(unittest.TestCase):
         self.assertFalse(is_external_resource_only("別表第1\nキャプション", image, False))
         self.assertFalse(is_external_resource_only("別表第1\nキャプション\nもう1行", image, True))
         self.assertTrue(is_external_resource_only("別表第1\n\n", image, True))
+        # Multi-figure: one caption line per panel is the allowance.
+        self.assertTrue(is_external_resource_only("別表第1\nその1\nその2\nその3", image, True, 3))
+        self.assertTrue(is_external_resource_only("別表第1\nその1\nその2", image, True, 3))
+        self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, True, 2))
+        self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, True))
+        self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, False, 3))
