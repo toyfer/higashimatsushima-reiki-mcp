@@ -14,8 +14,15 @@ export const DEFAULT_SEARCH_MANIFEST = {
   },
 };
 
+// POST /mcp fails closed when AUTH_TOKEN is unset (SPEC §3.3), so the suite
+// authenticates by default: request() sends this Bearer token (callers may
+// override Authorization) and AUTH_ENV carries the matching secret. Tests
+// for the unauthenticated case build raw Requests against {} instead.
+export const TEST_AUTH_TOKEN = "test-secret";
+export const AUTH_ENV = { AUTH_TOKEN: TEST_AUTH_TOKEN };
+
 export function request(path, body, method = "POST", headers = {}) {
-  const init = { method, headers: { "Content-Type": "application/json", ...headers } };
+  const init = { method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${TEST_AUTH_TOKEN}`, ...headers } };
   if (body !== undefined) init.body = typeof body === "string" ? body : JSON.stringify(body);
   return new Request(`http://localhost${path}`, init);
 }
@@ -49,7 +56,7 @@ export function pagesRouter(routes) {
   return { impl, requested };
 }
 
-export async function callTool(name, args, env = {}) {
+export async function callTool(name, args, env = AUTH_ENV) {
   const res = await worker.fetch(
     request("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
     env
