@@ -254,6 +254,40 @@ class BuildStaticApiBehaviorTest(unittest.TestCase):
         assert health is not None and meta is not None
         self.assertEqual((health["commit_sha"], meta["commit_sha"]), ("", ""))
 
+    def test_figure_warning_taxonomy_is_classified(self) -> None:
+        self.assertEqual(build_static_api.classify_warning("figure_image_unresolved:word/x.png"), "blocking")
+        self.assertEqual(build_static_api.classify_warning("figure_caption_lines_unverified:別表"), "informational")
+        self.assertEqual(build_static_api.classify_warning("some_new_warning:x"), "unclassified")
+
+    def test_unresolved_figure_warning_blocks_the_law(self) -> None:
+        laws = self.sample_laws()[:1]
+        code, _api, health, meta = run_static_build(
+            self, laws, inject_warning="figure_image_unresolved:(empty)"
+        )
+        self.assertNotEqual(code, 0)
+        assert health is not None and meta is not None
+        self.assertFalse(health["ok"])
+        self.assertEqual(health["failure_count"], 1)
+        self.assertTrue(any("figure_image_unresolved" in f["error"] for f in meta["failures"]), meta["failures"])
+
+        code_strict, _api2, _health2, _meta2 = run_static_build(
+            self, laws, extra_args=["--fail-on-error"], inject_warning="figure_image_unresolved:(empty)"
+        )
+        self.assertEqual(code_strict, 3)
+
+    def test_unverified_caption_warning_is_informational(self) -> None:
+        code, _api, health, _meta = run_static_build(
+            self,
+            self.sample_laws(),
+            extra_args=["--fail-on-error"],
+            inject_warning="figure_caption_lines_unverified:別表第1",
+        )
+        self.assertEqual(code, 0)
+        assert health is not None
+        self.assertTrue(health["ok"])
+        self.assertGreater(health["warning_count"], 0)
+        self.assertEqual(health["failure_count"], 0)
+
     def test_informational_warning_does_not_block_fail_on_error(self) -> None:
         code, _api, health, _meta = run_static_build(
             self,

@@ -40,7 +40,16 @@ def public_law(data: dict[str, Any]) -> dict[str, Any]:
 
 
 # Warnings that always mean the structured output cannot be trusted.
-BLOCKING_WARNING_PREFIXES = ("item_structure_mismatch:", "no_articles_parsed")
+BLOCKING_WARNING_PREFIXES = (
+    "item_structure_mismatch:",
+    "no_articles_parsed",
+    # A figure_frame image whose src is empty or not a word/ path never
+    # becomes a resource (parse_honbun.py figure handling): the appendix
+    # would publish as complete while its figure reference is lost, so the
+    # law is content-incomplete rather than merely lower quality. Blocking
+    # keeps such a law out of the build instead of publishing it silently.
+    "figure_image_unresolved:",
+)
 # Warnings about an optional structure that is simply absent. They are recorded
 # in meta.json but do not stop a full build: one law without a 沿革 table must
 # not block publishing the other 1191.
@@ -53,7 +62,26 @@ INFORMATIONAL_WARNING_PREFIXES = (
     # A chapter heading that could not be structured is skipped from
     # body text (issue #50); the law is still publishable.
     "chapter_heading_unstructured:",
+    # Extra appendix lines before a figure cannot be verified as captions
+    # from text alone, but every line and the figure resource itself are
+    # published: this is a quality signal about caption completeness, not
+    # a loss of content, so it must not block the corpus.
+    "figure_caption_lines_unverified:",
 )
+
+
+def classify_warning(warning: str) -> str:
+    """Classify one parse warning as blocking / informational / unclassified.
+
+    Unclassified warnings are reported as their own class so a caller can
+    fail closed; they must be added to one of the prefix lists above in the
+    same change that introduces them (DESIGN D5).
+    """
+    if warning.startswith(BLOCKING_WARNING_PREFIXES):
+        return "blocking"
+    if warning.startswith(INFORMATIONAL_WARNING_PREFIXES):
+        return "informational"
+    return "unclassified"
 
 
 def validate_built_api(api_root: Path, index: list[dict[str, Any]], data_version: str) -> list[str]:
