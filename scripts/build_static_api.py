@@ -40,7 +40,16 @@ def public_law(data: dict[str, Any]) -> dict[str, Any]:
 
 
 # Warnings that always mean the structured output cannot be trusted.
-BLOCKING_WARNING_PREFIXES = ("item_structure_mismatch:", "no_articles_parsed")
+BLOCKING_WARNING_PREFIXES = (
+    "item_structure_mismatch:",
+    "no_articles_parsed",
+    # A figure_frame image whose src is empty or not a word/ path never
+    # becomes a resource (parse_honbun.py figure handling): the appendix
+    # would publish as complete while its figure reference is lost, so the
+    # law is content-incomplete rather than merely lower quality. Blocking
+    # keeps such a law out of the build instead of publishing it silently.
+    "figure_image_unresolved:",
+)
 # Warnings about an optional structure that is simply absent. They are recorded
 # in meta.json but do not stop a full build: one law without a 沿革 table must
 # not block publishing the other 1191.
@@ -53,7 +62,26 @@ INFORMATIONAL_WARNING_PREFIXES = (
     # A chapter heading that could not be structured is skipped from
     # body text (issue #50); the law is still publishable.
     "chapter_heading_unstructured:",
+    # Extra appendix lines before a figure cannot be verified as captions
+    # from text alone, but every line and the figure resource itself are
+    # published: this is a quality signal about caption completeness, not
+    # a loss of content, so it must not block the corpus.
+    "figure_caption_lines_unverified:",
 )
+
+
+def classify_warning(warning: str) -> str:
+    """Classify one parse warning as blocking / informational / unclassified.
+
+    Unclassified warnings are reported as their own class so a caller can
+    fail closed; they must be added to one of the prefix lists above in the
+    same change that introduces them (DESIGN D5).
+    """
+    if warning.startswith(BLOCKING_WARNING_PREFIXES):
+        return "blocking"
+    if warning.startswith(INFORMATIONAL_WARNING_PREFIXES):
+        return "informational"
+    return "unclassified"
 
 
 def validate_built_api(api_root: Path, index: list[dict[str, Any]], data_version: str) -> list[str]:
@@ -167,27 +195,56 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--only-id", action="append", default=[])
     parser.add_argument("--fail-on-error", action="store_true")
+    parser.add_argument("--from-data", action="store_true", help="Render from data/laws + manifest with zero network (DESIGN D3/D6)")
+    parser.add_argument("--data-root", default="data")
     args = parser.parse_args()
 
-    status = load_status(Path(args.status))
-    laws = status.get("laws") or []
-    if not laws:
-        print("No laws in status file. Run daily_check.py --mode collect first.", file=sys.stderr)
-        return 2
-    total_count = len(status.get("laws") or [])
+    if args.from_data:
+        # Lazy import: data_layer imports this module's warning classification.
+        from data_layer import load_manifest, validate_data, law_dir as data_law_dir
+
+        data_root = Path(args.data_root)
+        data_problems = validate_data(data_root)
+        if data_problems:
+            print(f"ERROR: stored data failed validation: {data_problems}", file=sys.stderr)
+            return 5
+        data_manifest = load_manifest(data_root)
+        entries = data_manifest.get("laws") or {}
+        laws = [
+            {
+                "id": law_id,
+                "url": str((entries[law_id] or {}).get("source_url") or ""),
+                "title": str((entries[law_id] or {}).get("index_title") or ""),
+            }
+            for law_id in sorted(entries)
+        ]
+        if not laws:
+            print("No laws in data manifest. Store fetched laws with data_layer.py first.", file=sys.stderr)
+            return 2
+        total_count = len(laws)
+        generated_from = data_manifest.get("generated_from") or {}
+        menu_hash = str(generated_from.get("menu_sha256", ""))
+        current_date = str(generated_from.get("content_current_date", ""))
+    else:
+        status = load_status(Path(args.status))
+        laws = status.get("laws") or []
+        if not laws:
+            print("No laws in status file. Run daily_check.py --mode collect first.", file=sys.stderr)
+            return 2
+        total_count = len(status.get("laws") or [])
+        try:
+            menu_html, menu_hash = fetch_text(MENU_URL)
+            current_date = extract_current_date(menu_html)
+        except FETCH_ERRORS as exc:
+            print(f"WARNING: menu fetch failed: {exc!r}", file=sys.stderr)
+            menu_hash = str(status.get("menu_sha256", ""))
+            current_date = str(status.get("current_date", ""))
+
     if args.only_id:
         wanted = set(args.only_id)
         laws = [law for law in laws if law.get("id") in wanted]
     if args.limit:
         laws = laws[: args.limit]
-
-    try:
-        menu_html, menu_hash = fetch_text(MENU_URL)
-        current_date = extract_current_date(menu_html)
-    except FETCH_ERRORS as exc:
-        print(f"WARNING: menu fetch failed: {exc!r}", file=sys.stderr)
-        menu_hash = str(status.get("menu_sha256", ""))
-        current_date = str(status.get("current_date", ""))
 
     out_root = Path(args.out)
     api_root = out_root / args.api_base
@@ -222,14 +279,32 @@ def main() -> int:
             if args.fail_on_error:
                 return 3
             continue
-        try:
-            html, _digest = fetch_text(url)
-        except FETCH_ERRORS as exc:
-            failures.append({"id": law_id, "url": url, "error": repr(exc)})
-            if args.fail_on_error:
-                return 3
-            continue
-        data = parse_honbun(html, law_id=law_id, source_url=url, index_title=title_hint)
+        if args.from_data:
+            try:
+                stored = json.loads((data_law_dir(Path(args.data_root), law_id) / "law.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                failures.append({"id": law_id, "url": url, "error": f"invalid_stored_law:{exc!r}"})
+                print(f"WARNING: {law_id} invalid_stored_law: {exc!r}", file=sys.stderr)
+                if args.fail_on_error:
+                    return 3
+                continue
+            required = ("title", "enacted_date", "ordinance_number", "classification", "articles", "article_count", "text_sha256", "parse_warnings")
+            if not isinstance(stored, dict) or any(field not in stored for field in required):
+                failures.append({"id": law_id, "url": url, "error": "invalid_stored_law:missing_field"})
+                print(f"WARNING: {law_id} invalid_stored_law: missing_field", file=sys.stderr)
+                if args.fail_on_error:
+                    return 3
+                continue
+            data = stored
+        else:
+            try:
+                html, _digest = fetch_text(url)
+            except FETCH_ERRORS as exc:
+                failures.append({"id": law_id, "url": url, "error": repr(exc)})
+                if args.fail_on_error:
+                    return 3
+                continue
+            data = parse_honbun(html, law_id=law_id, source_url=url, index_title=title_hint)
         law_warnings = list(data.get("parse_warnings", []))
         if law_warnings:
             warning_count += len(law_warnings)
@@ -270,7 +345,7 @@ def main() -> int:
             }
         )
         print(f"[{pos}/{len(laws)}] {law_id} {data['title']} articles={data['article_count']}")
-        if args.delay > 0:
+        if args.delay > 0 and not args.from_data:
             time.sleep(args.delay)
 
     meta = {

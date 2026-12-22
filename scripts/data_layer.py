@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""In-repo data layer for ordinance sources (DESIGN D1-D8, steps 1-3).
+
+Layout (D1/D2)::
+
+    data/
+      laws/<id>/source.html   decoded UTF-8 text exactly as the parser consumed it
+      laws/<id>/law.json      canonical parser output (no volatile builder fields, D3)
+      manifest.json           per-law version tuple + dataset header
+
+The manifest header carries ``schema_version`` (law.json shape, starts at 1),
+``parser_commit`` (the scripts-tree commit that produced the stored JSON),
+``generated_from`` (menu hash + content current date + law count) and the
+``fetched_at`` range.  Each per-law entry carries ``source_sha256`` (over the
+stored text, the re-parse identity), ``wire_sha256`` (the raw-byte digest
+``fetch_text`` already computes), ``text_sha256``, the real per-law
+``fetched_at``, ``index_title`` and ``source_url`` (D2), plus ``parse_warnings``
+copied from the stored JSON so informational warnings are recorded in the
+manifest entry as D5 requires.
+
+Stdlib only, no network anywhere in this module: ``store`` consumes text a
+caller already fetched, ``reparse`` reads only stored sources (D5) and
+``validate`` only reads the data tree.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Iterable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parse_honbun import parse_honbun
+
+SUPPORTED_SCHEMA_VERSION = 1
+SAFE_ID_RE = re.compile(r"^r\d+RG\d+$", re.I)
+# Volatile builder fields are added at Pages-build time and never stored (D3).
+VOLATILE_FIELDS = ("fetched_at_utc", "menu_sha256", "content_current_date", "data_version")
+COVERAGE_DROP_LIMIT = 0.10
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def manifest_path(data_root: Path) -> Path:
+    return Path(data_root) / "manifest.json"
+
+
+def laws_dir(data_root: Path) -> Path:
+    return Path(data_root) / "laws"
+
+
+def law_dir(data_root: Path, law_id: str) -> Path:
+    return laws_dir(data_root) / law_id
+
+
+def empty_manifest(schema_version: int = SUPPORTED_SCHEMA_VERSION, parser_commit: str = "") -> dict[str, Any]:
+    return {
+        "schema_version": schema_version,
+        "parser_commit": parser_commit,
+        "generated_from": {"menu_sha256": "", "content_current_date": "", "law_count": 0},
+        "fetched_at_range": {"earliest": None, "latest": None},
+        "laws": {},
+    }
+
+
+def load_manifest(data_root: Path) -> dict[str, Any]:
+    """Load data/manifest.json; a missing file means an empty manifest."""
+    path = manifest_path(data_root)
+    if not path.exists():
+        return empty_manifest()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"manifest is not an object: {path}")
+    data.setdefault("laws", {})
+    data.setdefault("generated_from", {"menu_sha256": "", "content_current_date": "", "law_count": 0})
+    data.setdefault("fetched_at_range", {"earliest": None, "latest": None})
+    return data
+
+
+def save_manifest(data_root: Path, manifest: dict[str, Any]) -> None:
+    path = manifest_path(data_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Sorted keys keep data commits diff-stable as laws are added/removed.
+    text = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    path.write_text(text, encoding="utf-8")
+
+
+def canonical_law(parser_output: dict[str, Any]) -> dict[str, Any]:
+    """Parser output with volatile builder fields stripped (D3)."""
+    return {k: v for k, v in parser_output.items() if k not in VOLATILE_FIELDS}
+
+
+def _fetched_at_range(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    stamps = [str(e.get("fetched_at") or "") for e in entries]
+    stamps = [s for s in stamps if s]
+    if not stamps:
+        return {"earliest": None, "latest": None}
+    return {"earliest": min(stamps), "latest": max(stamps)}
+
+
+def _refresh_header(manifest: dict[str, Any], *, menu_sha256: str = "", content_current_date: str = "") -> None:
+    generated_from = manifest.setdefault(
+        "generated_from", {"menu_sha256": "", "content_current_date": "", "law_count": 0}
+    )
+    if menu_sha256:
+        generated_from["menu_sha256"] = menu_sha256
+    if content_current_date:
+        generated_from["content_current_date"] = content_current_date
+    generated_from["law_count"] = len(manifest.get("laws") or {})
+    manifest["fetched_at_range"] = _fetched_at_range((manifest.get("laws") or {}).values())
+
+
+def _entry_from_fetch(fetch: dict[str, Any], law_data: dict[str, Any], *, text: str) -> dict[str, Any]:
+    return {
+        "source_sha256": sha256_text(text),
+        "wire_sha256": str(fetch.get("wire_sha256") or ""),
+        "text_sha256": str(law_data.get("text_sha256") or ""),
+        "fetched_at": str(fetch.get("fetched_at") or ""),
+        "index_title": str(fetch.get("index_title") or fetch.get("title") or law_data.get("index_title") or ""),
+        "source_url": str(fetch.get("source_url") or fetch.get("url") or law_data.get("source_url") or ""),
+        "parse_warnings": list(law_data.get("parse_warnings") or []),
+    }
+
+
+def _store_one(data_root: Path, manifest: dict[str, Any], fetch: dict[str, Any]) -> dict[str, Any]:
+    law_id = str(fetch.get("id") or fetch.get("law_id") or "")
+    if not SAFE_ID_RE.match(law_id):
+        raise ValueError(f"invalid law id: {law_id!r}")
+    if "text" not in fetch:
+        raise ValueError(f"fetch for {law_id} has no text")
+    text = str(fetch["text"])
+    entry_probe = _entry_from_fetch(fetch, {}, text=text)
+    law_data = canonical_law(
+        parse_honbun(
+            text,
+            law_id=law_id,
+            source_url=entry_probe["source_url"],
+            index_title=entry_probe["index_title"],
+        )
+    )
+    entry = _entry_from_fetch(fetch, law_data, text=text)
+    directory = law_dir(data_root, law_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "source.html").write_bytes(text.encode("utf-8"))
+    (directory / "law.json").write_text(json.dumps(law_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest.setdefault("laws", {})[law_id] = entry
+    return entry
+
+
+def store_law(
+    data_root: Path,
+    fetch: dict[str, Any],
+    *,
+    parser_commit: str = "",
+    menu_sha256: str = "",
+    content_current_date: str = "",
+    schema_version: int = SUPPORTED_SCHEMA_VERSION,
+) -> dict[str, Any]:
+    """Store one fetched law and update the manifest. Returns the manifest entry.
+
+    ``fetch`` keys: ``id``, ``text`` (decoded text as consumed by the parser),
+    ``wire_sha256`` (raw-byte digest from ``fetch_text``), ``source_url``,
+    ``index_title`` and the real per-law ``fetched_at``.
+    """
+    manifest = load_manifest(data_root)
+    manifest.setdefault("schema_version", schema_version)
+    if parser_commit:
+        manifest["parser_commit"] = parser_commit
+    entry = _store_one(data_root, manifest, fetch)
+    _refresh_header(manifest, menu_sha256=menu_sha256, content_current_date=content_current_date)
+    save_manifest(data_root, manifest)
+    return entry
+
+
+def store_laws(
+    data_root: Path,
+    fetches: Iterable[dict[str, Any]],
+    *,
+    parser_commit: str = "",
+    menu_sha256: str = "",
+    content_current_date: str = "",
+    schema_version: int = SUPPORTED_SCHEMA_VERSION,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """Store a batch of fetched laws and update the manifest once.
+
+    With ``replace=True`` the manifest is rebuilt from the batch alone and law
+    directories for ids in the previous manifest but not the batch are removed
+    (deletion by file removal, D7).  Without it, entries merge into the
+    existing manifest (the daily tier stores only changed laws).
+    """
+    fetches = list(fetches)
+    previous = load_manifest(data_root) if replace else None
+    manifest = empty_manifest(schema_version=schema_version, parser_commit=parser_commit) if replace else load_manifest(data_root)
+    manifest.setdefault("schema_version", schema_version)
+    if parser_commit:
+        manifest["parser_commit"] = parser_commit
+    for fetch in fetches:
+        _store_one(data_root, manifest, fetch)
+    if replace and previous is not None:
+        kept = {str(f.get("id") or f.get("law_id") or "") for f in fetches}
+        for law_id in sorted(set((previous.get("laws") or {}).keys()) - kept):
+            directory = law_dir(data_root, law_id)
+            if directory.exists():
+                shutil.rmtree(directory)
+    _refresh_header(manifest, menu_sha256=menu_sha256, content_current_date=content_current_date)
+    save_manifest(data_root, manifest)
+    return manifest
+
+
+def remove_law(data_root: Path, law_id: str) -> bool:
+    """Delete one stored law (directory + manifest entry). Returns whether it existed."""
+    manifest = load_manifest(data_root)
+    existed = law_id in (manifest.get("laws") or {})
+    directory = law_dir(data_root, law_id)
+    if directory.exists():
+        shutil.rmtree(directory)
+        existed = True
+    if existed:
+        (manifest.get("laws") or {}).pop(law_id, None)
+        _refresh_header(manifest)
+        save_manifest(data_root, manifest)
+    return existed
+
+
+def classify_law_change(old: dict[str, Any], new: dict[str, Any]) -> str:
+    """Primary per-law class for a stored law present in both manifests (D4/D7).
+
+    Precedence retitled > text_revision > source_only_churn > unchanged: a
+    title/URL change is the most visible metadata event, text_sha256 change
+    (with or without source change, e.g. parser-induced) is a real revision,
+    and a source/wire change with identical text is cosmetic HTML churn.  The
+    diff report records every underlying boolean so nothing is hidden.
+    """
+    retitled = str(old.get("index_title") or "") != str(new.get("index_title") or "") or str(
+        old.get("source_url") or ""
+    ) != str(new.get("source_url") or "")
+    if retitled:
+        return "retitled"
+    if str(old.get("text_sha256") or "") != str(new.get("text_sha256") or ""):
+        return "text_revision"
+    if str(old.get("source_sha256") or "") != str(new.get("source_sha256") or "") or str(
+        old.get("wire_sha256") or ""
+    ) != str(new.get("wire_sha256") or ""):
+        return "source_only_churn"
+    return "unchanged"
+
+
+def diff_manifests(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Hash-pair classification of every law between two manifests (D4/D7)."""
+    old_laws = old.get("laws") or {}
+    new_laws = new.get("laws") or {}
+    counts = {"unchanged": 0, "source_only_churn": 0, "text_revision": 0, "added": 0, "deleted": 0, "retitled": 0}
+    laws: dict[str, Any] = {}
+    for law_id in sorted(set(old_laws) | set(new_laws)):
+        old_entry = old_laws.get(law_id)
+        new_entry = new_laws.get(law_id)
+        if old_entry is None:
+            classification = "added"
+        elif new_entry is None:
+            classification = "deleted"
+        else:
+            classification = classify_law_change(old_entry, new_entry)
+        counts[classification] += 1
+        detail: dict[str, Any] = {"classification": classification}
+        if old_entry is not None and new_entry is not None:
+            detail["source_changed"] = str(old_entry.get("source_sha256") or "") != str(new_entry.get("source_sha256") or "")
+            detail["wire_changed"] = str(old_entry.get("wire_sha256") or "") != str(new_entry.get("wire_sha256") or "")
+            detail["text_changed"] = str(old_entry.get("text_sha256") or "") != str(new_entry.get("text_sha256") or "")
+            detail["retitled"] = str(old_entry.get("index_title") or "") != str(new_entry.get("index_title") or "") or str(
+                old_entry.get("source_url") or ""
+            ) != str(new_entry.get("source_url") or "")
+            if detail["retitled"]:
+                detail["old_index_title"] = str(old_entry.get("index_title") or "")
+                detail["new_index_title"] = str(new_entry.get("index_title") or "")
+        laws[law_id] = detail
+    return {
+        "counts": counts,
+        "total_old": len(old_laws),
+        "total_new": len(new_laws),
+        "parser_commit_changed": str(old.get("parser_commit") or "") != str(new.get("parser_commit") or ""),
+        "schema_version_old": old.get("schema_version"),
+        "schema_version_new": new.get("schema_version"),
+        "laws": laws,
+    }
+
+
+def validate_data(
+    data_root: Path,
+    previous_manifest: dict[str, Any] | None = None,
+    previous_count: int | None = None,
+) -> list[str]:
+    """Manifest <-> files consistency problems (empty = valid), D2/D6."""
+    root = Path(data_root)
+    path = manifest_path(root)
+    if not path.exists():
+        return ["missing_manifest"]
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"unreadable_manifest:{exc!r}"]
+    problems: list[str] = []
+    if not isinstance(manifest, dict):
+        return ["manifest_not_object"]
+    if manifest.get("schema_version") != SUPPORTED_SCHEMA_VERSION:
+        problems.append(f"unsupported_schema_version:{manifest.get('schema_version')!r}")
+    if "parser_commit" not in manifest:
+        problems.append("missing_parser_commit")
+    entries: dict[str, Any] = manifest.get("laws") or {}
+    if not isinstance(entries, dict):
+        return problems + ["bad_laws_type"]
+    generated_from = manifest.get("generated_from") or {}
+    header_count = generated_from.get("law_count")
+    if header_count is not None and header_count != len(entries):
+        problems.append(f"law_count_mismatch:header={header_count}:entries={len(entries)}")
+    expected_range = _fetched_at_range(entries.values())
+    recorded_range = manifest.get("fetched_at_range") or {}
+    for bound in ("earliest", "latest"):
+        if expected_range[bound] is not None and recorded_range.get(bound) != expected_range[bound]:
+            problems.append(f"fetched_at_range_mismatch:{bound}")
+
+    for law_id in sorted(entries):
+        entry = entries[law_id] or {}
+        if not SAFE_ID_RE.match(law_id):
+            problems.append(f"invalid_law_id:{law_id}")
+        directory = law_dir(root, law_id)
+        source_path = directory / "source.html"
+        if not source_path.exists():
+            problems.append(f"missing_source:{law_id}")
+        elif sha256_bytes(source_path.read_bytes()) != str(entry.get("source_sha256") or ""):
+            problems.append(f"source_sha256_mismatch:{law_id}")
+        law_path = directory / "law.json"
+        if not law_path.exists():
+            problems.append(f"missing_law_json:{law_id}")
+            continue
+        try:
+            law = json.loads(law_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append(f"unreadable_law_json:{law_id}:{exc!r}")
+            continue
+        if not isinstance(law, dict):
+            problems.append(f"bad_law_json_type:{law_id}")
+            continue
+        if law.get("id") != law_id:
+            problems.append(f"law_id_mismatch:{law_id}")
+        if str(law.get("text_sha256") or "") != str(entry.get("text_sha256") or ""):
+            problems.append(f"text_sha256_mismatch:{law_id}")
+        for field in VOLATILE_FIELDS:
+            if field in law:
+                problems.append(f"volatile_field_in_canonical:{law_id}:{field}")
+        if entry.get("source_url") and law.get("source_url") != entry.get("source_url"):
+            problems.append(f"source_url_mismatch:{law_id}")
+        if "index_title" in entry and law.get("index_title") != entry.get("index_title"):
+            problems.append(f"index_title_mismatch:{law_id}")
+        if "parse_warnings" in entry and list(law.get("parse_warnings") or []) != list(entry.get("parse_warnings") or []):
+            problems.append(f"parse_warnings_mismatch:{law_id}")
+
+    directory_root = laws_dir(root)
+    if directory_root.exists():
+        for child in sorted(directory_root.iterdir()):
+            if child.is_dir() and child.name not in entries:
+                problems.append(f"orphan_law_dir:{child.name}")
+
+    prev_count = previous_count
+    if prev_count is None and previous_manifest is not None:
+        prev_laws = previous_manifest.get("laws") or {}
+        prev_count = len(prev_laws) if isinstance(prev_laws, dict) else 0
+    if prev_count:
+        drop = (prev_count - len(entries)) / prev_count
+        if drop > COVERAGE_DROP_LIMIT:
+            problems.append(f"count_drop_too_large:{prev_count}->{len(entries)}")
+    return problems
+
+
+def _warning_delta(old_warnings: list[str], new_warnings: list[str]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    # Imported lazily: build_static_api imports this module for --from-data,
+    # so a top-level import here would be circular.
+    from build_static_api import classify_warning
+
+    def delta(source: list[str], other: list[str]) -> list[dict[str, str]]:
+        remaining = list(other)
+        out: list[dict[str, str]] = []
+        for warning in source:
+            if warning in remaining:
+                remaining.remove(warning)
+            else:
+                out.append({"warning": warning, "class": classify_warning(warning)})
+        return out
+
+    return delta(list(new_warnings), list(old_warnings)), delta(list(old_warnings), list(new_warnings))
+
+
+def reparse_data(data_root: Path, *, parser_commit: str = "", apply: bool = False) -> dict[str, Any]:
+    """Offline re-parse of every stored source (zero network, D5).
+
+    Returns the change report: per law whether the canonical JSON changed and
+    the warning delta classified blocking/informational/unclassified.  With
+    ``apply=True`` changed JSON is written back and the manifest updated, but
+    only when no blocking/unclassified warning was newly added and no law
+    failed to re-parse; otherwise the report carries ``refused`` and nothing
+    is written (a blocking class fails the data commit, D5).
+    """
+    root = Path(data_root)
+    manifest = load_manifest(root)
+    entries: dict[str, Any] = manifest.get("laws") or {}
+    laws: dict[str, Any] = {}
+    summary = {
+        "total": 0,
+        "changed": 0,
+        "unchanged": 0,
+        "errors": 0,
+        "blocking_added": 0,
+        "informational_added": 0,
+        "unclassified_added": 0,
+        "blocking_removed": 0,
+        "informational_removed": 0,
+        "unclassified_removed": 0,
+    }
+    pending_writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for law_id in sorted(entries):
+        entry = entries[law_id] or {}
+        summary["total"] += 1
+        directory = law_dir(root, law_id)
+        source_path = directory / "source.html"
+        law_path = directory / "law.json"
+        if not source_path.exists():
+            laws[law_id] = {"changed": False, "error": "missing_source"}
+            summary["errors"] += 1
+            continue
+        try:
+            stored = json.loads(law_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            laws[law_id] = {"changed": False, "error": f"unreadable_law_json:{exc!r}"}
+            summary["errors"] += 1
+            continue
+        text = source_path.read_bytes().decode("utf-8", errors="replace")
+        reparsed = canonical_law(
+            parse_honbun(
+                text,
+                law_id=law_id,
+                source_url=str(entry.get("source_url") or ""),
+                index_title=str(entry.get("index_title") or ""),
+            )
+        )
+        changed = reparsed != stored
+        added, removed = _warning_delta(
+            list(stored.get("parse_warnings") or []), list(reparsed.get("parse_warnings") or [])
+        )
+        for item in added:
+            summary[f"{item['class']}_added"] = summary.get(f"{item['class']}_added", 0) + 1
+        for item in removed:
+            summary[f"{item['class']}_removed"] = summary.get(f"{item['class']}_removed", 0) + 1
+        laws[law_id] = {
+            "changed": changed,
+            "old_text_sha256": str(stored.get("text_sha256") or ""),
+            "new_text_sha256": str(reparsed.get("text_sha256") or ""),
+            "added_warnings": added,
+            "removed_warnings": removed,
+        }
+        summary["changed" if changed else "unchanged"] += 1
+        if changed:
+            pending_writes.append((law_id, reparsed, entry))
+
+    blocking_added = summary["blocking_added"] + summary["unclassified_added"]
+    report: dict[str, Any] = {
+        "summary": summary,
+        "parser_commit": parser_commit or str(manifest.get("parser_commit") or ""),
+        "applied": False,
+        "refused": False,
+        "laws": laws,
+    }
+    if apply:
+        if blocking_added or summary["errors"]:
+            report["refused"] = True
+            report["refuse_reason"] = (
+                "blocking_or_unclassified_warnings_added" if blocking_added else "reparse_errors"
+            )
+            return report
+        for law_id, reparsed, entry in pending_writes:
+            (law_dir(root, law_id) / "law.json").write_text(
+                json.dumps(reparsed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            entry["text_sha256"] = str(reparsed.get("text_sha256") or "")
+            entry["parse_warnings"] = list(reparsed.get("parse_warnings") or [])
+        if parser_commit:
+            manifest["parser_commit"] = parser_commit
+        _refresh_header(manifest)
+        save_manifest(root, manifest)
+        report["applied"] = True
+        report["written"] = [law_id for law_id, _data, _entry in pending_writes]
+    return report
+
+
+def _load_json_file(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _emit(report: Any, out: str | None) -> None:
+    text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(text, encoding="utf-8")
+    print(text, end="")
+
+
+def _cmd_store(args: argparse.Namespace) -> int:
+    raw = _load_json_file(Path(args.input))
+    if not isinstance(raw, list):
+        print("ERROR: store input must be a list of fetch entries", file=sys.stderr)
+        return 2
+    fetches: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            print("ERROR: store input entries must be objects", file=sys.stderr)
+            return 2
+        entry = dict(item)
+        if "text" not in entry and entry.get("source_path"):
+            candidate = Path(str(entry["source_path"]))
+            if not candidate.is_absolute():
+                beside_input = Path(args.input).resolve().parent / candidate
+                candidate = beside_input if beside_input.exists() else candidate
+            entry["text"] = candidate.read_text(encoding="utf-8", errors="replace")
+            entry.setdefault("wire_sha256", sha256_bytes(candidate.read_bytes()))
+        fetches.append(entry)
+    store_laws(
+        Path(args.data_root),
+        fetches,
+        parser_commit=args.parser_commit,
+        menu_sha256=args.menu_sha256,
+        content_current_date=args.content_current_date,
+        replace=args.replace,
+    )
+    print(f"stored {len(fetches)} law(s) under {args.data_root}")
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    old = _load_json_file(Path(args.old_manifest))
+    new = _load_json_file(Path(args.new_manifest))
+    _emit(diff_manifests(old, new), args.out)
+    return 0
+
+
+def _cmd_reparse(args: argparse.Namespace) -> int:
+    report = reparse_data(Path(args.data_root), parser_commit=args.parser_commit, apply=args.apply)
+    _emit(report, args.out)
+    blocking_added = report["summary"]["blocking_added"] + report["summary"]["unclassified_added"]
+    if report.get("refused") or (args.fail_on_blocking and blocking_added):
+        return 3
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    previous = _load_json_file(Path(args.previous_manifest)) if args.previous_manifest else None
+    problems = validate_data(Path(args.data_root), previous_manifest=previous)
+    _emit({"ok": not problems, "problems": problems}, args.out)
+    return 1 if problems else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Store, diff, re-parse and validate the in-repo law data layer (offline).")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_store = sub.add_parser("store", help="Store fetched (text, wire_digest) entries + index metadata")
+    p_store.add_argument("--data-root", default="data")
+    p_store.add_argument("--input", required=True, help="JSON list of {id,text|source_path,wire_sha256,source_url,index_title,fetched_at}")
+    p_store.add_argument("--parser-commit", default="")
+    p_store.add_argument("--menu-sha256", default="")
+    p_store.add_argument("--content-current-date", default="")
+    p_store.add_argument("--replace", action="store_true", help="Rebuild the manifest from this batch only")
+    p_store.set_defaults(func=_cmd_store)
+
+    p_diff = sub.add_parser("diff", help="Hash-pair classification between two manifests")
+    p_diff.add_argument("--old-manifest", required=True)
+    p_diff.add_argument("--new-manifest", required=True)
+    p_diff.add_argument("--out", default="")
+    p_diff.set_defaults(func=_cmd_diff)
+
+    p_reparse = sub.add_parser("reparse", help="Offline re-parse of stored sources")
+    p_reparse.add_argument("--data-root", default="data")
+    p_reparse.add_argument("--parser-commit", default="")
+    p_reparse.add_argument("--apply", action="store_true", help="Write changed JSON back (refused on blocking warning deltas)")
+    p_reparse.add_argument("--fail-on-blocking", action="store_true", help="Exit 3 when a blocking/unclassified warning was newly added")
+    p_reparse.add_argument("--out", default="")
+    p_reparse.set_defaults(func=_cmd_reparse)
+
+    p_validate = sub.add_parser("validate", help="Manifest <-> files consistency + count-drop guard")
+    p_validate.add_argument("--data-root", default="data")
+    p_validate.add_argument("--previous-manifest", default="")
+    p_validate.add_argument("--out", default="")
+    p_validate.set_defaults(func=_cmd_validate)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc!r}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

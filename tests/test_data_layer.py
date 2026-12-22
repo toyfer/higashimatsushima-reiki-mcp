@@ -1,0 +1,421 @@
+import copy
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import build_static_api
+import data_layer
+
+
+def make_page(title: str, sentence: str) -> str:
+    return (
+        "<html><head><title>t</title></head><body>"
+        '<div id="primary">'
+        f"<p>○{title}</p><p>令和7年4月1日</p><p>条例第1号</p>"
+        f"<p>(趣旨)</p><p>第1条　{sentence}</p>"
+        "</div><!-- /本文 -->"
+        f'<div id="secondary"><h2 class="heading-lv2A">{title}</h2>'
+        '<span class="taikei-item">第1編 総規</span></div></body></html>'
+    )
+
+
+def fetch_for(law_id: str, text: str, *, wire_sha256: str | None = None, title: str = "条例", fetched_at: str = "2026-12-01T00:00:00+00:00") -> dict:
+    return {
+        "id": law_id,
+        "text": text,
+        "wire_sha256": wire_sha256 or hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "source_url": f"https://example.invalid/reiki_honbun/{law_id}.html",
+        "index_title": title,
+        "fetched_at": fetched_at,
+    }
+
+
+class StoreTest(unittest.TestCase):
+    def test_store_writes_source_canonical_json_and_manifest_tuple(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            text_a = make_page("条例A", "本文Aである。")
+            text_b = make_page("条例B", "本文Bである。")
+            manifest = data_layer.store_laws(
+                root,
+                [
+                    fetch_for("r122RG00000001", text_a, wire_sha256="wire-a", title="条例A", fetched_at="2026-12-01T01:00:00+00:00"),
+                    fetch_for("r122RG00000002", text_b, wire_sha256="wire-b", title="条例B", fetched_at="2026-12-02T01:00:00+00:00"),
+                ],
+                parser_commit="abc1234",
+                menu_sha256="menuhash",
+                content_current_date="令和8年6月26日",
+            )
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["parser_commit"], "abc1234")
+            self.assertEqual(manifest["generated_from"]["menu_sha256"], "menuhash")
+            self.assertEqual(manifest["generated_from"]["content_current_date"], "令和8年6月26日")
+            self.assertEqual(manifest["generated_from"]["law_count"], 2)
+            self.assertEqual(manifest["fetched_at_range"]["earliest"], "2026-12-01T01:00:00+00:00")
+            self.assertEqual(manifest["fetched_at_range"]["latest"], "2026-12-02T01:00:00+00:00")
+
+            entry = manifest["laws"]["r122RG00000001"]
+            self.assertEqual(entry["source_sha256"], hashlib.sha256(text_a.encode("utf-8")).hexdigest())
+            self.assertEqual(entry["wire_sha256"], "wire-a")
+            self.assertEqual(entry["fetched_at"], "2026-12-01T01:00:00+00:00")
+            self.assertEqual(entry["index_title"], "条例A")
+            self.assertTrue(entry["source_url"].endswith("/r122RG00000001.html"))
+
+            stored_text = (root / "laws" / "r122RG00000001" / "source.html").read_text(encoding="utf-8")
+            self.assertEqual(stored_text, text_a)
+            law = json.loads((root / "laws" / "r122RG00000001" / "law.json").read_text(encoding="utf-8"))
+            self.assertEqual(law["text_sha256"], entry["text_sha256"])
+            self.assertEqual(law["title"], "条例A")
+            for field in data_layer.VOLATILE_FIELDS:
+                self.assertNotIn(field, law)
+            self.assertIn("plain_text", law)
+
+    def test_store_merges_then_replace_prunes_deletions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_laws(root, [fetch_for("r122RG00000001", make_page("A", "a。")), fetch_for("r122RG00000002", make_page("B", "b。"))], parser_commit="p1")
+            data_layer.store_law(root, fetch_for("r122RG00000001", make_page("A", "a改。")), parser_commit="p1")
+            manifest = data_layer.load_manifest(root)
+            self.assertEqual(sorted(manifest["laws"]), ["r122RG00000001", "r122RG00000002"])
+
+            manifest = data_layer.store_laws(root, [fetch_for("r122RG00000001", make_page("A", "a改。"))], parser_commit="p1", replace=True)
+            self.assertEqual(sorted(manifest["laws"]), ["r122RG00000001"])
+            self.assertFalse((root / "laws" / "r122RG00000002").exists())
+
+    def test_remove_law_and_invalid_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_laws(root, [fetch_for("r122RG00000001", make_page("A", "a。"))])
+            self.assertTrue(data_layer.remove_law(root, "r122RG00000001"))
+            self.assertFalse(data_layer.remove_law(root, "r122RG00000001"))
+            self.assertEqual(data_layer.load_manifest(root)["laws"], {})
+            with self.assertRaises(ValueError):
+                data_layer.store_laws(root, [fetch_for("BAD", make_page("A", "a。"))])
+
+
+class DiffTest(unittest.TestCase):
+    def entry(self, **kw: str) -> dict:
+        base = {"source_sha256": "s", "wire_sha256": "w", "text_sha256": "t", "index_title": "旧題", "source_url": "https://example.invalid/1.html", "fetched_at": "2026-12-01T00:00:00+00:00"}
+        base.update(kw)
+        return base
+
+    def test_all_six_classifications(self) -> None:
+        old = {"parser_commit": "p1", "schema_version": 1, "laws": {
+            "r122RG00000001": self.entry(),
+            "r122RG00000002": self.entry(),
+            "r122RG00000003": self.entry(),
+            "r122RG00000004": self.entry(),
+            "r122RG00000005": self.entry(),
+        }}
+        new = {"parser_commit": "p2", "schema_version": 1, "laws": {
+            "r122RG00000001": self.entry(),
+            "r122RG00000002": self.entry(source_sha256="s2", wire_sha256="w2"),
+            "r122RG00000003": self.entry(source_sha256="s3", wire_sha256="w3", text_sha256="t3"),
+            "r122RG00000004": self.entry(index_title="新題"),
+            "r122RG00000006": self.entry(),
+        }}
+        report = data_layer.diff_manifests(old, new)
+        self.assertEqual(report["counts"], {"unchanged": 1, "source_only_churn": 1, "text_revision": 1, "added": 1, "deleted": 1, "retitled": 1})
+        self.assertEqual(report["laws"]["r122RG00000002"]["classification"], "source_only_churn")
+        self.assertTrue(report["laws"]["r122RG00000002"]["source_changed"])
+        self.assertFalse(report["laws"]["r122RG00000002"]["text_changed"])
+        self.assertTrue(report["laws"]["r122RG00000004"]["retitled"])
+        self.assertEqual(report["laws"]["r122RG00000004"]["new_index_title"], "新題")
+        self.assertTrue(report["parser_commit_changed"])
+
+    def test_parser_induced_text_change_is_text_revision(self) -> None:
+        old = {"laws": {"r122RG00000001": self.entry()}}
+        new = {"laws": {"r122RG00000001": self.entry(text_sha256="t-new")}}
+        report = data_layer.diff_manifests(old, new)
+        self.assertEqual(report["laws"]["r122RG00000001"]["classification"], "text_revision")
+
+    def test_stored_hash_pair_churn_and_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_text = make_page("条例A", "本文である。")
+            churn_text = base_text.replace("<p>(趣旨)</p>", "<p>(趣旨)</p><!-- cosmetic -->")
+            revised_text = make_page("条例A", "改めた本文である。")
+            for label, text, expected in (("churn", churn_text, "source_only_churn"), ("rev", revised_text, "text_revision")):
+                with self.subTest(label=label):
+                    root_old = Path(tmp) / label / "old"
+                    root_new = Path(tmp) / label / "new"
+                    data_layer.store_laws(root_old, [fetch_for("r122RG00000001", base_text, title="条例A")])
+                    data_layer.store_laws(root_new, [fetch_for("r122RG00000001", text, title="条例A")])
+                    report = data_layer.diff_manifests(data_layer.load_manifest(root_old), data_layer.load_manifest(root_new))
+                    self.assertEqual(report["laws"]["r122RG00000001"]["classification"], expected)
+
+
+class ValidateTest(unittest.TestCase):
+    def populated(self, root: Path) -> Path:
+        data_layer.store_laws(root, [fetch_for("r122RG00000001", make_page("A", "a。")), fetch_for("r122RG00000002", make_page("B", "b。"))], parser_commit="p1")
+        return root
+
+    def test_clean_tree_validates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_tampering_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            (root / "laws" / "r122RG00000001" / "source.html").write_text("tampered", encoding="utf-8")
+            law_path = root / "laws" / "r122RG00000002" / "law.json"
+            law = json.loads(law_path.read_text(encoding="utf-8"))
+            law["data_version"] = "volatile"
+            law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+            (root / "laws" / "r122RG00000999").mkdir(parents=True)
+            problems = data_layer.validate_data(root)
+            self.assertIn("source_sha256_mismatch:r122RG00000001", problems)
+            self.assertIn("volatile_field_in_canonical:r122RG00000002:data_version", problems)
+            self.assertIn("orphan_law_dir:r122RG00000999", problems)
+
+    def test_schema_version_and_missing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            manifest = data_layer.load_manifest(root)
+            manifest["schema_version"] = 99
+            data_layer.save_manifest(root, manifest)
+            (root / "laws" / "r122RG00000001" / "law.json").unlink()
+            problems = data_layer.validate_data(root)
+            self.assertIn("unsupported_schema_version:99", problems)
+            self.assertIn("missing_law_json:r122RG00000001", problems)
+
+    def test_count_drop_guard_refuses_over_ten_percent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            previous = {"laws": {f"r122RG000000{i:02d}": {} for i in range(10)}}
+            problems = data_layer.validate_data(root, previous_manifest=previous)
+            self.assertTrue(any(p.startswith("count_drop_too_large:10->2") for p in problems), problems)
+            same = data_layer.validate_data(root, previous_count=2)
+            self.assertFalse(any(p.startswith("count_drop") for p in same), same)
+
+
+class ReparseTest(unittest.TestCase):
+    def populated(self, root: Path) -> Path:
+        data_layer.store_laws(root, [fetch_for("r122RG00000001", make_page("A", "a。"))], parser_commit="p1")
+        return root
+
+    def test_reparse_unchanged_is_clean_and_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            report = data_layer.reparse_data(root)
+            self.assertEqual(report["summary"]["changed"], 0)
+            self.assertEqual(report["summary"]["errors"], 0)
+            self.assertFalse(report["applied"])
+
+    def test_reparse_apply_restores_tampered_json_and_updates_parser_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            law_path = root / "laws" / "r122RG00000001" / "law.json"
+            law = json.loads(law_path.read_text(encoding="utf-8"))
+            law["title"] = "書き換えた題名"
+            law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
+
+            report = data_layer.reparse_data(root)
+            self.assertEqual(report["summary"]["changed"], 1)
+            self.assertEqual(json.loads(law_path.read_text(encoding="utf-8"))["title"], "書き換えた題名")
+
+            report = data_layer.reparse_data(root, parser_commit="p2", apply=True)
+            self.assertTrue(report["applied"])
+            self.assertEqual(json.loads(law_path.read_text(encoding="utf-8"))["title"], "A")
+            self.assertEqual(data_layer.load_manifest(root)["parser_commit"], "p2")
+
+    def _reparse_with_injected_warning(self, root: Path, warning: str, **kw) -> dict:
+        original = data_layer.parse_honbun
+
+        def wrapped(html, **kwargs):
+            data = original(html, **kwargs)
+            data["parse_warnings"] = list(data.get("parse_warnings") or []) + [warning]
+            return data
+
+        with unittest.mock.patch.object(data_layer, "parse_honbun", wrapped):
+            return data_layer.reparse_data(root, **kw)
+
+    def test_informational_warning_delta_applies_and_is_recorded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            report = self._reparse_with_injected_warning(root, "figure_caption_lines_unverified:別表", parser_commit="p2", apply=True)
+            self.assertEqual(report["summary"]["informational_added"], 1)
+            self.assertTrue(report["applied"])
+            entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            self.assertIn("figure_caption_lines_unverified:別表", entry["parse_warnings"])
+
+    def test_blocking_and_unclassified_deltas_refuse_apply(self) -> None:
+        for warning, key in (("figure_image_unresolved:x", "blocking_added"), ("brand_new_warning:x", "unclassified_added")):
+            with self.subTest(warning=warning), tempfile.TemporaryDirectory() as tmp:
+                root = self.populated(Path(tmp) / "data")
+                before = (root / "laws" / "r122RG00000001" / "law.json").read_text(encoding="utf-8")
+                report = self._reparse_with_injected_warning(root, warning, parser_commit="p2", apply=True)
+                self.assertEqual(report["summary"][key], 1)
+                self.assertTrue(report["refused"])
+                self.assertFalse(report["applied"])
+                self.assertEqual((root / "laws" / "r122RG00000001" / "law.json").read_text(encoding="utf-8"), before)
+
+
+class CliTest(unittest.TestCase):
+    def test_store_validate_diff_reparse_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "data"
+            fetches = [
+                fetch_for("r122RG00000001", make_page("A", "a。"), title="A"),
+                fetch_for("r122RG00000002", make_page("B", "b。"), title="B"),
+            ]
+            input_path = base / "fetches.json"
+            input_path.write_text(json.dumps(fetches, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(data_layer.main(["store", "--data-root", str(root), "--input", str(input_path), "--parser-commit", "p1"]), 0)
+            self.assertEqual(data_layer.main(["validate", "--data-root", str(root)]), 0)
+            self.assertEqual(data_layer.main(["reparse", "--data-root", str(root), "--fail-on-blocking"]), 0)
+
+            old_manifest = base / "old.json"
+            old_manifest.write_text((root / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
+            data_layer.remove_law(root, "r122RG00000002")
+            self.assertEqual(data_layer.main(["diff", "--old-manifest", str(old_manifest), "--new-manifest", str(root / "manifest.json")]), 0)
+
+
+VOLATILE_NORMALIZED = {"fetched_at_utc", "generated_at_utc", "data_version", "menu_sha256", "content_current_date", "commit_sha"}
+
+
+def normalize_for_compare(value):
+    if isinstance(value, dict):
+        return {k: normalize_for_compare(v) for k, v in value.items() if k not in VOLATILE_NORMALIZED}
+    if isinstance(value, list):
+        return [normalize_for_compare(v) for v in value]
+    return value
+
+
+def snapshot_api(site_root: Path) -> dict:
+    snapshot: dict[str, object] = {}
+    for path in sorted(site_root.rglob("*")):
+        if path.is_file():
+            rel = str(path.relative_to(site_root))
+            if path.suffix == ".json":
+                snapshot[rel] = normalize_for_compare(json.loads(path.read_text(encoding="utf-8")))
+            else:
+                snapshot[rel] = path.read_text(encoding="utf-8")
+    return snapshot
+
+
+class FromDataBuilderTest(unittest.TestCase):
+    def fixture_corpus(self, base: Path):
+        specs = [
+            ("r122RG00000001", "条例A", "本文Aである。"),
+            ("r122RG00000002", "条例B", "本文Bである。"),
+        ]
+        pages = {law_id: make_page(title, sentence) for law_id, title, sentence in specs}
+        status_laws = [
+            {"id": law_id, "url": f"https://example.invalid/reiki_honbun/{law_id}.html", "title": title}
+            for law_id, title, _sentence in specs
+        ]
+        fetches = [fetch_for(law_id, pages[law_id], title=title, fetched_at="2026-12-01T00:00:00+00:00") for law_id, title, _s in specs]
+        return pages, status_laws, fetches
+
+    def run_fetch_build(self, base: Path, pages: dict, status_laws: list) -> Path:
+        status_path = base / "status.json"
+        status_path.write_text(json.dumps({"laws": status_laws, "menu_sha256": "menuhash", "current_date": "令和8年6月26日"}, ensure_ascii=False), encoding="utf-8")
+
+        def fake_fetch(url: str, timeout: int = 30):
+            if "reiki_menu" in url or url == build_static_api.MENU_URL:
+                return "<html>内容現在 令和8年6月26日</html>", "menuhash"
+            for law_id, html in pages.items():
+                if url.endswith(f"{law_id}.html"):
+                    return html, hashlib.sha256(html.encode("utf-8")).hexdigest()
+            raise AssertionError(url)
+
+        out = base / "site-fetch"
+        argv = ["build_static_api.py", "--status", str(status_path), "--out", str(out), "--delay", "0"]
+        with unittest.mock.patch.object(build_static_api, "fetch_text", fake_fetch), unittest.mock.patch.object(sys, "argv", argv):
+            with _silent():
+                code = build_static_api.main()
+        self.assertEqual(code, 0)
+        return out
+
+    def run_from_data_build(self, base: Path, data_root: Path, out_name: str = "site-data", extra: list | None = None) -> tuple[int, Path]:
+        out = base / out_name
+        argv = ["build_static_api.py", "--from-data", "--data-root", str(data_root), "--out", str(out), "--delay", "0"] + list(extra or [])
+
+        def forbidden_fetch(url: str, timeout: int = 30):
+            raise AssertionError(f"network fetch attempted in --from-data mode: {url}")
+
+        with unittest.mock.patch.object(build_static_api, "fetch_text", forbidden_fetch), unittest.mock.patch.object(sys, "argv", argv):
+            with _silent():
+                code = build_static_api.main()
+        return code, out
+
+    def test_from_data_builds_offline_with_volatile_fields_added(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _pages, _status_laws, fetches = self.fixture_corpus(base)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1", menu_sha256="menuhash", content_current_date="令和8年6月26日")
+            code, out = self.run_from_data_build(base, data_root)
+            self.assertEqual(code, 0)
+            api = out / "api"
+            health = json.loads((api / "health.json").read_text(encoding="utf-8"))
+            self.assertTrue(health["ok"])
+            self.assertEqual((health["law_count"], health["expected_count"]), (2, 2))
+            law = json.loads((api / "laws" / "r122RG00000001.json").read_text(encoding="utf-8"))
+            self.assertEqual(law["menu_sha256"], "menuhash")
+            self.assertEqual(law["content_current_date"], "令和8年6月26日")
+            self.assertEqual(law["data_version"], health["data_version"])
+            self.assertIn("fetched_at_utc", law)
+            self.assertNotIn("plain_text", law)
+
+    def test_from_data_and_fetch_builds_are_equivalent_except_volatile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pages, status_laws, fetches = self.fixture_corpus(base)
+            fetch_out = self.run_fetch_build(base, pages, status_laws)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1", menu_sha256="menuhash", content_current_date="令和8年6月26日")
+            code, data_out = self.run_from_data_build(base, data_root)
+            self.assertEqual(code, 0)
+            self.assertEqual(snapshot_api(fetch_out), snapshot_api(data_out))
+
+    def test_from_data_refuses_inconsistent_stored_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _pages, _status_laws, fetches = self.fixture_corpus(base)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1")
+            (data_root / "laws" / "r122RG00000001" / "source.html").write_text("tampered", encoding="utf-8")
+            code, out = self.run_from_data_build(base, data_root)
+            self.assertEqual(code, 5)
+            self.assertFalse((out / "api" / "health.json").exists())
+
+    def test_from_data_only_id_keeps_full_expected_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _pages, _status_laws, fetches = self.fixture_corpus(base)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1")
+            code, out = self.run_from_data_build(base, data_root, extra=["--only-id", "r122RG00000002"])
+            self.assertEqual(code, 0)
+            health = json.loads((out / "api" / "health.json").read_text(encoding="utf-8"))
+            self.assertFalse(health["ok"])
+            self.assertEqual((health["expected_count"], health["selected_count"], health["law_count"]), (2, 1, 1))
+
+
+class _silent:
+    def __enter__(self):
+        import contextlib
+        import io
+
+        self._stdout = contextlib.redirect_stdout(io.StringIO())
+        self._stderr = contextlib.redirect_stderr(io.StringIO())
+        self._stdout.__enter__()
+        self._stderr.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self._stderr.__exit__(*exc)
+        return self._stdout.__exit__(*exc)
+
+
+if __name__ == "__main__":
+    unittest.main()
