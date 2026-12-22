@@ -341,6 +341,32 @@ class ContentStatusTest(unittest.TestCase):
         chunks = {c["label"]: c for c in chunk_law(figure_law) if c["kind"] == "appendix_table"}
         self.assertEqual(chunks["別表第2(第20条関係)"]["content_status"], "complete")
 
+    def test_multi_figure_appendix_with_one_caption_per_panel_is_external(self):
+        # Three figure entries share the appendix label (r122RG00000289 shape);
+        # the chunk stays singular (first panel) but is external_resource_only.
+        figure_law = law(
+            id="r122RG00000289",
+            appendix_tables=[
+                "別表第2(第11条関係)(投票所の配置図)\nその1 選挙が1つの場合\n"
+                "その2 選挙が2つで投票箱を1つ設けた場合\nその3 選挙が2つで投票箱を2つ設けた場合"
+            ],
+            resources=[
+                {"label": "別表第2(第11条関係)(投票所の配置図)", "kind": "appendix", "href": "", "image_url": "word/r122IG00000069.jpg"},
+                {"label": "別表第2(第11条関係)(投票所の配置図)", "kind": "appendix", "href": "", "image_url": "word/r122IG00000070.jpg"},
+                {"label": "別表第2(第11条関係)(投票所の配置図)", "kind": "appendix", "href": "", "image_url": "word/r122IG00000071.jpg"},
+            ],
+            appendix_table_resource_index=[0],
+        )
+        chunks = {c["label"]: c for c in chunk_law(figure_law) if c["kind"] == "appendix_table"}
+        flagged = chunks["別表第2(第11条関係)(投票所の配置図)"]
+        self.assertEqual(flagged["content_status"], "external_resource_only")
+        self.assertEqual(flagged["resource"]["image_url"], "word/r122IG00000069.jpg")
+
+        # A fourth caption line exceeds three panels: back to complete.
+        figure_law["appendix_tables"] = [figure_law["appendix_tables"][0] + "\n補足の行"]
+        chunks = {c["label"]: c for c in chunk_law(figure_law) if c["kind"] == "appendix_table"}
+        self.assertEqual(chunks["別表第2(第11条関係)(投票所の配置図)"]["content_status"], "complete")
+
 
 if __name__ == "__main__":
     unittest.main()

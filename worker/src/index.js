@@ -502,13 +502,14 @@ function articleText(article) {
 
 // Predicate spec is fixed in reiki-129-figure-resource DESIGN §2 (lead-revised).
 // Do not change one side only: the Python and JS copies must stay identical.
-function isExternalResourceOnly(text, resource, allowCaption) {
+function isExternalResourceOnly(text, resource, allowCaption, figureCount = 1) {
   if (!resource) return false;
   const lines = String(text || "")
     .split("\n")
     .filter((line) => line.trim());
   if (lines.length <= 1) return true;
-  if (allowCaption && String(resource.image_url || "").trim() && lines.length - 1 === 1) return true;
+  const allowance = Math.max(1, Number(figureCount) || 1);
+  if (allowCaption && String(resource.image_url || "").trim() && lines.length - 1 <= allowance) return true;
   return false;
 }
 
@@ -547,7 +548,9 @@ function lawUnits(law) {
       heading: "",
       unitIndex: position + 1,
       text,
-      content_status: isExternalResourceOnly(text, resource, true) ? "external_resource_only" : "complete",
+      content_status: isExternalResourceOnly(text, resource, true, appendixFigureCount(law, position))
+        ? "external_resource_only"
+        : "complete",
       resource,
     });
   });
@@ -580,6 +583,27 @@ function appendixResource(law, position) {
     return null;
   }
   return resources[position] || null;
+}
+
+// Count figure panels of one appendix from the resources list. The parser
+// emits one entry per figure_frame image, all sharing the appendix heading
+// as label, with an empty href and a word/ image; laws published before
+// multi-figure support have one such entry and count as 1 (legacy allowance).
+// Mirrors _figure_count_at in scripts/search_index.py.
+function appendixFigureCount(law, position) {
+  const resource = appendixResource(law, position);
+  if (!resource || typeof resource !== "object") return 1;
+  const label = String(resource.label || "");
+  if (!label) return 1;
+  const resources = Array.isArray(law.resources) ? law.resources : [];
+  let count = 0;
+  for (const item of resources) {
+    if (!item || typeof item !== "object" || String(item.label || "") !== label) continue;
+    if (String(item.href || "").trim()) continue;
+    if (!String(item.image_url || "").trim().startsWith("word/")) continue;
+    count += 1;
+  }
+  return Math.max(count, 1);
 }
 
 function resolveResourceUrl(value, sourceUrl) {
@@ -1105,7 +1129,13 @@ async function callTool(env, name, args) {
     const unitResource =
       kind === "appendix_table" ? appendixResource(law, n - 1) : kind === "appendix_style" ? styleResource(law, n - 1, text) : null;
     const contentStatus =
-      (kind === "appendix_table" || kind === "appendix_style") && isExternalResourceOnly(text, unitResource, kind === "appendix_table")
+      (kind === "appendix_table" || kind === "appendix_style") &&
+      isExternalResourceOnly(
+        text,
+        unitResource,
+        kind === "appendix_table",
+        kind === "appendix_table" ? appendixFigureCount(law, n - 1) : 1
+      )
         ? "external_resource_only"
         : "complete";
     // Appendix tables additionally carry the row/cell structure recovered

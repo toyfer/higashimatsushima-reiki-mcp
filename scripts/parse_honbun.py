@@ -152,14 +152,18 @@ def appendix_table_branch(label: str) -> int | None:
 
 # Predicate spec is fixed in reiki-129-figure-resource DESIGN §2 (lead-revised).
 # Do not change one side only: the Python and JS copies must stay identical.
-def is_external_resource_only(text: str, resource: Any, allow_caption: bool = False) -> bool:
+def is_external_resource_only(
+    text: str, resource: Any, allow_caption: bool = False, figure_count: int = 1
+) -> bool:
     """Unified external_resource_only predicate (DESIGN §2, lead-revised).
 
     Split the non-empty lines of ``text`` into the heading (first line) and
     the remaining lines: no resource -> False; no remaining line -> True;
     caption allowance enabled, an image resource (``image_url`` non-empty)
-    assigned, and exactly one remaining (caption) line -> True; else False.
-    様式 (allow_caption=False) keeps the legacy heading-only behaviour.
+    assigned, and at most one remaining (caption) line per figure -> True;
+    else False. ``figure_count`` defaults to 1, which is exactly the legacy
+    single-caption allowance. 様式 (allow_caption=False) keeps the legacy
+    heading-only behaviour.
     """
     if not resource:
         return False
@@ -170,7 +174,7 @@ def is_external_resource_only(text: str, resource: Any, allow_caption: bool = Fa
         allow_caption
         and isinstance(resource, dict)
         and str(resource.get("image_url") or "").strip()
-        and len(lines) - 1 == 1
+        and len(lines) - 1 <= max(1, int(figure_count or 1))
     ):
         return True
     return False
@@ -893,15 +897,15 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
     # Figure resources (issue #129) are built only now that each appendix's
     # heading is final, and appended at the end of `resources`: the
     # parse_resources xref/form order and seq assignment must not see them.
-    # One appendix takes one figure resource (first wins); the rest are
-    # surfaced as warnings instead of being dropped silently.
-    seen_figure_tables: set[int] = set()
+    # Every figure seen while its appendix was open becomes its own resource
+    # entry (multi-panel appendices such as r122RG00000289 別表第2/第3 keep
+    # all panels); `appendix_table_resource_index` still points at the first
+    # entry per appendix, so the existing map contract is unchanged and the
+    # remaining panels are reachable through the `resources` list itself.
+    figure_counts: dict[int, int] = {}
     next_seq = max((int(resource.get("seq") or 0) for resource in resources if isinstance(resource, dict)), default=0)
     for table_position, figure_src in pending_figures:
-        if table_position in seen_figure_tables:
-            structure_warnings.append(f"figure_image_unattached:{figure_src}")
-            continue
-        seen_figure_tables.add(table_position)
+        figure_counts[table_position] = figure_counts.get(table_position, 0) + 1
         label = appendix_tables[table_position].split("\n", 1)[0].strip()
         next_seq += 1
         resources.append(
@@ -942,16 +946,22 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
     # Decided from the resolved mapping, not from "resources exist": a law whose
     # only resources are 様式 must not flag a one-line table heading that has no
     # file of its own (issue #61 review).
-    for table, resource_index in zip(appendix_tables, build_resource_map(appendix_tables, resources)):
+    for table_position, (table, resource_index) in enumerate(
+        zip(appendix_tables, build_resource_map(appendix_tables, resources))
+    ):
         resource = resources[resource_index] if resource_index is not None else None
-        if is_external_resource_only(table, resource, True):
+        # One caption line may accompany each figure panel of this appendix.
+        # An image assigned by parse_resources (no pending figure) keeps the
+        # legacy allowance of a single caption line.
+        figure_count = figure_counts.get(table_position, 0) or 1
+        if is_external_resource_only(table, resource, True, figure_count):
             parse_warnings.append(f"external_resource_only:{table[:30]}")
         elif isinstance(resource, dict) and str(resource.get("image_url") or "").strip():
-            # An image-assigned appendix with 2+ lines after the heading
-            # stays complete, but whether those lines are mere captions
-            # cannot be verified from the text alone (issue #129).
+            # An image-assigned appendix whose lines after the heading exceed
+            # one caption per figure stays complete, but whether those extra
+            # lines are mere captions cannot be verified from the text alone.
             nonempty_lines = [line for line in table.splitlines() if line.strip()]
-            if len(nonempty_lines) >= 3:
+            if len(nonempty_lines) - 1 > figure_count:
                 parse_warnings.append(f"figure_caption_lines_unverified:{nonempty_lines[0].strip()[:30]}")
     history = parse_history(html)
     if not history and history_scope(html) is not None:
