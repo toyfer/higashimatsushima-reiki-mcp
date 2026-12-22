@@ -253,22 +253,36 @@ class _StructuredLineExtractor(HTMLParser):
             # The city emits an all-empty colspec row inside <thead>; it
             # carries no text (the line path drops it too), so it is not a
             # data row. Only drop a row that is all-empty AND has no cover
-            # from above at its start: a fully covered row (even with zero
-            # source cells) is kept as [] so later row numbers do not shift.
+            # from above at its start: a covered row is kept so later row
+            # numbers do not shift and its incoming coverage is consumed.
             # A dropped row does not consume coverage from above, and its
             # own registrations are discarded with it (it is not published).
-            keep = any(cell.strip() for cell in self._cur_row) or self._row_had_coverage
+            # A covered all-empty row is normalised to [] in both rows and
+            # spans (never its empty source cells): publishing [""] would
+            # add a "" to the flattened rows that the text lines do not
+            # have. Its incoming coverage is still consumed, but coverage
+            # its own unpublished cells would register is discarded, like
+            # a dropped row's, so internal coverage stays exactly what the
+            # published spans describe (no phantom parent column).
+            has_text = any(cell.strip() for cell in self._cur_row)
+            keep = has_text or self._row_had_coverage
             if keep:
-                self._cur_table.append(self._cur_row)
-                if self._cur_spans_table is not None:
-                    self._cur_spans_table.append(self._cur_row_spans or [])
+                if has_text:
+                    self._cur_table.append(self._cur_row)
+                    if self._cur_spans_table is not None:
+                        self._cur_spans_table.append(self._cur_row_spans or [])
+                else:
+                    self._cur_table.append([])
+                    if self._cur_spans_table is not None:
+                        self._cur_spans_table.append([])
                 next_coverage: dict[int, int] = {}
                 for covered, remaining in self._row_coverage_at_start.items():
                     if remaining - 1 > 0:
                         next_coverage[covered] = remaining - 1
-                for covered, remaining in self._row_new_coverage.items():
-                    if remaining > next_coverage.get(covered, 0):
-                        next_coverage[covered] = remaining
+                if has_text:
+                    for covered, remaining in self._row_new_coverage.items():
+                        if remaining > next_coverage.get(covered, 0):
+                            next_coverage[covered] = remaining
                 self._coverage = next_coverage
         self._cur_row = None
         self._cur_row_spans = None

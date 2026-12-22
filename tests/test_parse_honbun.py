@@ -901,6 +901,147 @@ class StructureBoundaryAndTableContextTest(unittest.TestCase):
         flat = [line for row in law["appendix_table_rows"][0] for cell in row for line in cell.split("\n")]
         self.assertEqual(flat, law["appendix_tables"][0].split("\n")[1:])
 
+    def test_appendix_table_spans_all_empty_source_row_under_coverage_is_normalized(self) -> None:
+        # Review #127 follow-up: a covered row whose only source cell is
+        # empty must be kept as [] in both rows and spans, not as [""]. The
+        # old parser dropped such a row, so publishing [""] added a "" to
+        # the flattened rows that the text lines do not have. The row still
+        # counts for row numbers and consumes one row of the coverage from
+        # above: the "1" (rowspan=3) parent ends exactly after the B row.
+        def build(empty_row: str) -> str:
+            return primary_page(
+                "東松島市手数料テスト条例",
+                '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+                '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+                '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+                '<tr><td><p class="p">号</p></td><td><p class="p">金額</p></td></tr>'
+                '<tr><td rowspan="3"><p class="p">1</p></td><td><p class="p">A</p></td></tr>'
+                f'{empty_row}'
+                '<tr><td><p class="p">B</p></td></tr>'
+                '<tr><td><p class="p">2</p></td><td><p class="p">C</p></td></tr>'
+                '</table></div></div></div></div>',
+            )
+
+        one = lambda col: {"col": col, "rowspan": 1, "colspan": 1}  # noqa: E731
+        expected_rows = [[["号", "金額"], ["1", "A"], [], ["B"], ["2", "C"]]]
+        expected_spans = [
+            [
+                [one(0), one(1)],
+                [{"col": 0, "rowspan": 3, "colspan": 1}, one(1)],
+                [],
+                [one(1)],
+                [one(0), one(1)],
+            ]
+        ]
+        for empty_row in ('<tr><td></td></tr>', '<tr><td rowspan="2"></td></tr>'):
+            law = parse_honbun(
+                build(empty_row), law_id="r122RG00000070", source_url="https://example.test/70.html"
+            )
+            self.assertEqual(law["appendix_table_rows"], expected_rows)
+            self.assertEqual(law["appendix_table_spans"], expected_spans)
+            self.assertEqual(len(law["appendix_table_spans"][0]), len(law["appendix_table_rows"][0]))
+            self.assertEqual(law["appendix_table_rows"][0][2], [])
+            self.assertEqual(law["appendix_table_spans"][0][2], [])
+            # The rowspan=2 empty cell in the second build registers no
+            # coverage of its own (it is not published), so B stays at
+            # col 1 instead of being pushed to a phantom col 2.
+            covered = self._covered_parents(law["appendix_table_rows"][0], law["appendix_table_spans"][0])
+            self.assertEqual(covered[(2, 0)], "1")
+            self.assertEqual(covered[(3, 0)], "1")
+            self.assertEqual(covered[(3, 1)], "B")
+            self.assertEqual(covered[(4, 0)], "2")
+            flat = [line for row in law["appendix_table_rows"][0] for cell in row for line in cell.split("\n")]
+            self.assertEqual(flat, law["appendix_tables"][0].split("\n")[1:])
+
+    def test_appendix_table_spans_multiple_tables_plain_then_span_stay_parallel(self) -> None:
+        # Two <table> blocks in one appendix entry: the first has no span
+        # (its spans are reconstructed as sequential col), the second has
+        # a rowspan. The concatenated spans must stay parallel to rows.
+        plain_table = (
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<tr><td><p class="p">見出し1</p></td><td><p class="p">見出し2</p></td></tr>'
+            '<tr><td><p class="p">P1</p></td><td><p class="p">Q1</p></td></tr>'
+            '</table></div></div></div></div>'
+        )
+        span_table = (
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<tr><td rowspan="2"><p class="p">S1</p></td><td><p class="p">T1</p></td></tr>'
+            '<tr><td><p class="p">T2</p></td></tr>'
+            '</table></div></div></div></div>'
+        )
+        html = primary_page(
+            "東松島市手数料テスト条例",
+            '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+            f'{plain_table}\n{span_table}',
+        )
+        law = parse_honbun(html, law_id="r122RG00000070", source_url="https://example.test/70.html")
+        one = lambda col: {"col": col, "rowspan": 1, "colspan": 1}  # noqa: E731
+        self.assertEqual(
+            law["appendix_table_rows"],
+            [[["見出し1", "見出し2"], ["P1", "Q1"], ["S1", "T1"], ["T2"]]],
+        )
+        self.assertEqual(
+            law["appendix_table_spans"],
+            [
+                [
+                    [one(0), one(1)],
+                    [one(0), one(1)],
+                    [{"col": 0, "rowspan": 2, "colspan": 1}, one(1)],
+                    [one(1)],
+                ]
+            ],
+        )
+        self.assertEqual(len(law["appendix_table_spans"][0]), len(law["appendix_table_rows"][0]))
+        covered = self._covered_parents(law["appendix_table_rows"][0], law["appendix_table_spans"][0])
+        self.assertEqual(covered[(3, 0)], "S1")
+        flat = [line for row in law["appendix_table_rows"][0] for cell in row for line in cell.split("\n")]
+        self.assertEqual(flat, law["appendix_tables"][0].split("\n")[1:])
+
+    def test_appendix_table_spans_multiple_tables_span_then_plain_stay_parallel(self) -> None:
+        # Reverse order of the previous test: the span table comes first,
+        # so the following plain table's spans are reconstructed.
+        plain_table = (
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<tr><td><p class="p">見出し1</p></td><td><p class="p">見出し2</p></td></tr>'
+            '<tr><td><p class="p">P1</p></td><td><p class="p">Q1</p></td></tr>'
+            '</table></div></div></div></div>'
+        )
+        span_table = (
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<tr><td rowspan="2"><p class="p">S1</p></td><td><p class="p">T1</p></td></tr>'
+            '<tr><td><p class="p">T2</p></td></tr>'
+            '</table></div></div></div></div>'
+        )
+        html = primary_page(
+            "東松島市手数料テスト条例",
+            '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+            f'{span_table}\n{plain_table}',
+        )
+        law = parse_honbun(html, law_id="r122RG00000070", source_url="https://example.test/70.html")
+        one = lambda col: {"col": col, "rowspan": 1, "colspan": 1}  # noqa: E731
+        self.assertEqual(
+            law["appendix_table_rows"],
+            [[["S1", "T1"], ["T2"], ["見出し1", "見出し2"], ["P1", "Q1"]]],
+        )
+        self.assertEqual(
+            law["appendix_table_spans"],
+            [
+                [
+                    [{"col": 0, "rowspan": 2, "colspan": 1}, one(1)],
+                    [one(1)],
+                    [one(0), one(1)],
+                    [one(0), one(1)],
+                ]
+            ],
+        )
+        self.assertEqual(len(law["appendix_table_spans"][0]), len(law["appendix_table_rows"][0]))
+        covered = self._covered_parents(law["appendix_table_rows"][0], law["appendix_table_spans"][0])
+        self.assertEqual(covered[(1, 0)], "S1")
+        flat = [line for row in law["appendix_table_rows"][0] for cell in row for line in cell.split("\n")]
+        self.assertEqual(flat, law["appendix_tables"][0].split("\n")[1:])
+
     def test_appendix_table_spans_none_without_effective_span(self) -> None:
         html = primary_page(
             "東松島市手数料テスト条例",
