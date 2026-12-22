@@ -268,7 +268,7 @@ class SweepStoreTest(unittest.TestCase):
             report = data_layer.store_sweep_laws(root, [first], parser_commit="p1")
             self.assertEqual(report["stored"], ["r122RG00000001"])
             self.assertEqual(report["unchanged"], [])
-            self.assertEqual(report["counts"], {"stored": 1, "unchanged": 0, "failed": 0})
+            self.assertEqual(report["counts"], {"stored": 1, "unchanged": 0, "pruned": 0, "failed": 0})
             law_dir = root / "laws" / "r122RG00000001"
             before = {
                 "manifest": (root / "manifest.json").read_bytes(),
@@ -482,6 +482,86 @@ class SweepStoreTest(unittest.TestCase):
             self.assertEqual(report["failed"], [])
             self.assertTrue((root / "laws" / "r122RG00000001" / "law.json").exists())
             self.assertEqual(data_layer.validate_data(root), [])
+
+
+    def _seed_ten_laws(self, root: Path) -> list[str]:
+        ids = [f"r122RG{10000000 + i:08d}" for i in range(1, 11)]
+        data_layer.store_sweep_laws(
+            root,
+            [fetch_for(law_id, make_page(f"T{i}", f"sentence {i}。"), title=f"T{i}") for i, law_id in enumerate(ids, start=1)],
+            parser_commit="p1",
+        )
+        return ids
+
+    def test_weekly_prune_removes_absent_files_and_entry_and_validates(self) -> None:
+        # PR-B: prune_index_ids is the freshly collected full index;
+        # the one absent law (id 10 of 10, exactly the 90% guard
+        # boundary) leaves files + entry, the rest stay untouched, and
+        # validation -- including the previous-manifest count-drop
+        # guard -- is clean (drop is 10%, not over the limit).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            ids = self._seed_ten_laws(root)
+            previous = data_layer.load_manifest(root)
+            kept = ids[:9]
+            doomed = ids[9]
+            report = data_layer.store_sweep_laws(
+                root,
+                [],
+                parser_commit="p1",
+                prune_index_ids=kept,
+            )
+            self.assertEqual(report["pruned"], [doomed])
+            self.assertEqual(report["counts"], {"stored": 0, "unchanged": 0, "pruned": 1, "failed": 0})
+            self.assertFalse((root / "laws" / doomed).exists())
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), kept)
+            for law_id in kept:
+                self.assertTrue((root / "laws" / law_id / "law.json").exists())
+            self.assertEqual(data_layer.validate_data(root), [])
+            self.assertEqual(data_layer.validate_data(root, previous_manifest=previous), [])
+
+    def test_without_prune_index_ids_nothing_is_pruned(self) -> None:
+        # Default (daily-diff / merge-only) behaviour is unchanged: an
+        # absent-from-batch law is kept.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            ids = self._seed_ten_laws(root)
+            report = data_layer.store_sweep_laws(root, [], parser_commit="p1")
+            self.assertEqual(report["pruned"], [])
+            self.assertEqual(report["counts"]["pruned"], 0)
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), ids)
+
+    def test_shrink_guard_refuses_before_any_write(self) -> None:
+        # An index at 50% of the corpus is a truncated crawl: the
+        # store raises before writing anything -- no prune, and not
+        # even a genuinely changed present law is stored.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            ids = self._seed_ten_laws(root)
+            before = (root / "manifest.json").read_bytes()
+            changed = fetch_for(ids[0], make_page("T1", "changed sentence。"), title="T1")
+            with self.assertRaises(data_layer.SweepShrinkGuardError) as ctx:
+                data_layer.store_sweep_laws(
+                    root,
+                    [changed],
+                    parser_commit="p2",
+                    prune_index_ids=ids[:5],
+                )
+            self.assertEqual((ctx.exception.index_total, ctx.exception.manifest_count), (5, 10))
+            self.assertEqual((root / "manifest.json").read_bytes(), before)
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), ids)
+            for law_id in ids:
+                self.assertTrue((root / "laws" / law_id / "law.json").exists())
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_shrink_guard_threshold_is_complementary_to_drop_limit(self) -> None:
+        # PR-B reconciliation: PRUNE_SHRINK_THRESHOLD == 1 - drop limit,
+        # so guard-passing attested prunes cannot trip validate's
+        # count-drop guard (unattested drops still do).
+        self.assertAlmostEqual(data_layer.PRUNE_SHRINK_THRESHOLD, 1.0 - data_layer.COVERAGE_DROP_LIMIT)
+        self.assertTrue(data_layer.prune_shrink_guard_tripped(89, 100))
+        self.assertFalse(data_layer.prune_shrink_guard_tripped(90, 100))
+        self.assertFalse(data_layer.prune_shrink_guard_tripped(0, 0))
 
 
 class DiffTest(unittest.TestCase):

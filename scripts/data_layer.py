@@ -26,7 +26,10 @@ failed laws in a batch are recorded in the batch report returned by
 which the backfill caller persists as its coverage report. The
 changed-only sweep path is ``store_sweep_laws`` (design step 5): a law
 whose wire/source/text triple and metadata still match its manifest
-entry is reported unchanged and left completely untouched.
+entry is reported unchanged and left completely untouched. Its weekly
+mode (PR-B) additionally prunes manifest entries absent from the
+freshly collected full index, fail-closed behind the shrink guard
+(``PRUNE_SHRINK_THRESHOLD``).
 
 The manifest header carries ``schema_version`` (law.json shape, starts at 1),
 ``parser_commit`` (the scripts-tree commit that produced the stored JSON),
@@ -98,6 +101,15 @@ APPARATUS_DEPENDENT_WARNINGS = ("history_table_empty_or_unrecognized",)
 # string-typed when present) when the header date is unknown.
 ATTRIBUTION_REQUIRED_FIELDS = tuple(DATASET_ATTRIBUTION)
 COVERAGE_DROP_LIMIT = 0.10
+# Weekly prune shrink guard (step 5 PR-B, D7 fail-closed): a freshly
+# collected full index smaller than this fraction of the pre-run stored
+# corpus is treated as a truncated crawl, never as a mass repeal --
+# prune nothing and fail the run. Deliberately complementary to
+# COVERAGE_DROP_LIMIT (0.90 == 1 - 0.10): index-attested deletions that
+# pass this guard and whose remaining laws store successfully cannot
+# trip validate_data's count-drop guard, while unattested drops (mass
+# store failure, manual ops) still do.
+PRUNE_SHRINK_THRESHOLD = 0.90
 
 
 def sha256_text(text: str) -> str:
@@ -401,6 +413,32 @@ def store_laws(
     return {"stored": stored, "failed": failed}
 
 
+class SweepShrinkGuardError(ValueError):
+    """Weekly prune refused: collected index implausibly smaller than corpus.
+
+    Raised by ``store_sweep_laws`` before anything is written, so a
+    truncated index crawl can never become a mass deletion (PR-B
+    fail-closed shrink guard). The sweep driver pre-checks the same
+    condition before fetching (``prune_shrink_guard_tripped``) and
+    reports it as a blocked run instead of reaching this raise.
+    """
+
+    def __init__(self, index_total: int, manifest_count: int) -> None:
+        self.index_total = index_total
+        self.manifest_count = manifest_count
+        self.threshold = PRUNE_SHRINK_THRESHOLD
+        super().__init__(
+            f"weekly prune blocked by shrink guard: index_total={index_total} "
+            f"< {PRUNE_SHRINK_THRESHOLD:.0%} of manifest_count={manifest_count}; "
+            "refusing to prune (possible truncated index crawl)"
+        )
+
+
+def prune_shrink_guard_tripped(index_total: int, manifest_count: int) -> bool:
+    """True when a weekly prune must be refused fail-closed (see threshold)."""
+    return manifest_count > 0 and index_total < PRUNE_SHRINK_THRESHOLD * manifest_count
+
+
 def _sweep_entry_matches(data_root: Path, law_id: str, stored: Any, prepared: dict[str, Any]) -> bool:
     """True when a prepared sweep entry is identical to the stored entry.
 
@@ -430,16 +468,28 @@ def store_sweep_laws(
     menu_sha256: str = "",
     content_current_date: str = "",
     schema_version: int = SUPPORTED_SCHEMA_VERSION,
+    prune_index_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Changed-only store for fetch->store sweeps (design step 5, PR-A).
+    """Changed-only store for fetch->store sweeps (design step 5, PR-A/PR-B).
 
     A new entry point rather than a flag on ``store_laws``: the existing
     batch contract (``{"stored", "failed"}``, always-store, optional
     ``replace`` pruning) is kept byte-for-byte intact for its current
-    callers, and the sweep gets its own report shape. Merge-only -- a
-    sweep never prunes laws absent from its batch (deletion policy is
-    the backfill/PR-B decision, not this store path); ``store_laws``'s
-    ``replace=True`` remains the pruning path.
+    callers, and the sweep gets its own report shape. Merge-only by
+    default -- a sweep never prunes laws absent from its batch
+    (``store_laws``'s ``replace=True`` remains that pruning path).
+
+    Weekly prune (PR-B, D7): when ``prune_index_ids`` is given (the
+    weekly driver passes the freshly collected full index's ids), then
+    after storing, every manifest entry whose id is absent from that
+    set is pruned -- its ``data/laws/<id>/`` directory is removed and
+    the entry dropped (deletion by file removal; history retains it).
+    The sweep driver passes this in weekly mode only; daily-diff never
+    prunes. Fail-closed shrink guard: if the index is implausibly
+    smaller than the pre-run stored corpus (``index_total`` below
+    ``PRUNE_SHRINK_THRESHOLD`` of the manifest law count -- a truncated
+    crawl, not a mass repeal), ``SweepShrinkGuardError`` is raised
+    before anything is written and nothing is pruned or stored.
 
     Per law, the fetch is fully prepared first (body-layer extraction +
     full-page parse, writing nothing -- the M3 contract), then the
@@ -477,11 +527,22 @@ def store_sweep_laws(
     that produced the stored JSON, D2), so an all-unchanged sweep under
     a new parser does not rewrite the header.
 
-    Returns ``{"stored": [...], "unchanged": [...], "failed": [{"id",
-    "reason"}], "counts": {"stored": n, "unchanged": n, "failed": n}}``.
+    Returns ``{"stored": [...], "unchanged": [...], "pruned": [...],
+    "failed": [{"id", "reason"}], "counts": {"stored": n, "unchanged": n,
+    "pruned": n, "failed": n}}`` (``pruned`` is empty unless
+    ``prune_index_ids`` was given).
     """
     fetches = list(fetches)
     manifest = load_manifest(data_root)
+    manifest_count_before = len(manifest.get("laws") or {})
+    index_ids: set[str] | None = None
+    if prune_index_ids is not None:
+        index_ids = {str(law_id) for law_id in prune_index_ids}
+        # Fail-closed shrink guard, checked before anything is written:
+        # a truncated crawl must never prune (or store against) a corpus
+        # it implausibly shrinks.
+        if prune_shrink_guard_tripped(len(index_ids), manifest_count_before):
+            raise SweepShrinkGuardError(len(index_ids), manifest_count_before)
     manifest.setdefault("schema_version", schema_version)
     if parser_commit:
         manifest["parser_commit"] = parser_commit
@@ -513,11 +574,31 @@ def store_sweep_laws(
         save_manifest(data_root, manifest)
     stored = list(dict.fromkeys(stored))
     unchanged = list(dict.fromkeys(unchanged))
+    pruned: list[str] = []
+    if index_ids is not None:
+        # Weekly prune (PR-B): index-attested absence is the deletion
+        # signal (D7). Directory + manifest entry are both removed, so
+        # the post-prune tree validates clean.
+        for law_id in sorted(set((manifest.get("laws") or {}).keys()) - index_ids):
+            directory = law_dir(Path(data_root), law_id)
+            if directory.exists():
+                shutil.rmtree(directory)
+            (manifest.get("laws") or {}).pop(law_id, None)
+            pruned.append(law_id)
+        if pruned:
+            _refresh_header(manifest, menu_sha256=menu_sha256, content_current_date=content_current_date)
+            save_manifest(data_root, manifest)
     return {
         "stored": stored,
         "unchanged": unchanged,
+        "pruned": pruned,
         "failed": failed,
-        "counts": {"stored": len(stored), "unchanged": len(unchanged), "failed": len(failed)},
+        "counts": {
+            "stored": len(stored),
+            "unchanged": len(unchanged),
+            "pruned": len(pruned),
+            "failed": len(failed),
+        },
     }
 
 

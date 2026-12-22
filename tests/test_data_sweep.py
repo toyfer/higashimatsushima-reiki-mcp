@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -9,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+import build_static_api
 import data_layer
 import data_sweep
 
@@ -73,7 +76,7 @@ class WeeklySweepTest(unittest.TestCase):
             report = data_sweep.run_sweep(
                 index, {}, root, mode="weekly", parser_commit="p1", delay=0, fetch_fn=fetch
             )
-            self.assertEqual(report["counts"], {"index_total": 2, "selected": 2, "stored": 2, "unchanged": 0, "failed": 0, "skipped": 0})
+            self.assertEqual(report["counts"], {"index_total": 2, "selected": 2, "stored": 2, "unchanged": 0, "pruned": 0, "failed": 0, "skipped": 0})
             self.assertEqual([entry["outcome"] for entry in report["laws"]], ["stored", "stored"])
             self.assertEqual(report["mode"], "weekly")
             self.assertEqual(report["parser_commit"], "p1")
@@ -165,7 +168,7 @@ class DailyDiffSelectionTest(unittest.TestCase):
             self.assertEqual((by_id[new]["selection_reason"], by_id[new]["outcome"]), ("new_in_index", "stored"))
             self.assertEqual(
                 report["counts"],
-                {"index_total": 5, "selected": 4, "stored": 3, "unchanged": 1, "failed": 0, "skipped": 1},
+                {"index_total": 5, "selected": 4, "stored": 3, "unchanged": 1, "pruned": 0, "failed": 0, "skipped": 1},
             )
             # The retitle landed in the manifest via the changed-only store.
             self.assertEqual(data_layer.load_manifest(root)["laws"][retitled]["index_title"], "NewTitle")
@@ -184,6 +187,149 @@ class DailyDiffSelectionTest(unittest.TestCase):
             data_sweep.select_laws("daily-diff", current, previous, {law_id}),
             {law_id: "moved"},
         )
+
+
+class WeeklyPruneTest(unittest.TestCase):
+    """PR-B weekly prune: driver level (store level is in test_data_layer)."""
+
+    def _seed_ten(self, root: Path) -> tuple[list[str], dict[str, str], dict[str, dict]]:
+        ids = [f"r122RG{10000000 + i:08d}" for i in range(1, 11)]
+        pages = {law_id: make_page(f"T{i}", f"sentence {i}。") for i, law_id in enumerate(ids, start=1)}
+        index = {law_id: law_entry(law_id, title=f"T{i}") for i, law_id in enumerate(ids, start=1)}
+        data_layer.store_sweep_laws(
+            root,
+            [
+                {
+                    "id": law_id,
+                    "text": pages[law_id],
+                    "wire_sha256": hashlib.sha256(pages[law_id].encode("utf-8")).hexdigest(),
+                    "fetched_at": "2026-12-01T00:00:00+00:00",
+                    "index_title": index[law_id]["title"],
+                    "source_url": index[law_id]["url"],
+                }
+                for law_id in ids
+            ],
+            parser_commit="p1",
+        )
+        return ids, pages, index
+
+    def test_weekly_prunes_index_absent_law_and_reports_pruned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            ids, pages, index = self._seed_ten(root)
+            kept, doomed = ids[:9], ids[9]
+            current = {law_id: index[law_id] for law_id in kept}
+            report = data_sweep.run_sweep(
+                current, {}, root, mode="weekly", parser_commit="p1", delay=0, fetch_fn=fake_fetch(pages)
+            )
+            self.assertEqual(report["counts"]["pruned"], 1)
+            self.assertEqual(report["counts"]["unchanged"], 9)
+            by_id = {entry["id"]: entry for entry in report["laws"]}
+            self.assertEqual(by_id[doomed]["outcome"], "pruned")
+            self.assertEqual(by_id[doomed]["reason"], "absent_from_index")
+            self.assertFalse(report.get("prune_blocked"))
+            self.assertFalse((root / "laws" / doomed).exists())
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), kept)
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_daily_diff_with_missing_id_does_not_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            ids, pages, index = self._seed_ten(root)
+            current = {law_id: index[law_id] for law_id in ids[:9]}
+            calls: list[str] = []
+            report = data_sweep.run_sweep(
+                current,
+                current,
+                root,
+                mode="daily-diff",
+                parser_commit="p1",
+                delay=0,
+                fetch_fn=fake_fetch(pages, calls),
+            )
+            self.assertEqual(report["counts"]["pruned"], 0)
+            self.assertEqual(calls, [])
+            self.assertTrue((root / "laws" / ids[9] / "law.json").exists())
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), ids)
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_shrink_guard_blocks_prune_before_any_fetch(self) -> None:
+        # Index at 50% of the corpus: blocked run, nothing fetched,
+        # stored, or pruned.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            ids, pages, index = self._seed_ten(root)
+            current = {law_id: index[law_id] for law_id in ids[:5]}
+            calls: list[str] = []
+            report = data_sweep.run_sweep(
+                current, {}, root, mode="weekly", parser_commit="p1", delay=0, fetch_fn=fake_fetch(pages, calls)
+            )
+            self.assertTrue(report["prune_blocked"])
+            self.assertEqual(report["shrink_guard"]["index_total"], 5)
+            self.assertEqual(report["shrink_guard"]["manifest_count"], 10)
+            self.assertEqual(report["counts"]["pruned"], 0)
+            self.assertEqual(report["counts"]["stored"], 0)
+            self.assertEqual(calls, [])
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), ids)
+            for law_id in ids:
+                self.assertTrue((root / "laws" / law_id / "law.json").exists())
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_shrink_guard_cli_exits_nonzero_and_writes_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            ids, _pages, index = self._seed_ten(root)
+
+            def forbidden(url: str) -> tuple[str, str]:
+                raise AssertionError("must not fetch when the shrink guard blocks")
+
+            index_path = Path(tmp) / "latest.json"
+            index_path.write_text(
+                json.dumps({"laws": [index[law_id] for law_id in ids[:5]]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            coverage = Path(tmp) / "coverage.json"
+            argv = [
+                "data_sweep.py",
+                "--mode", "weekly",
+                "--index", str(index_path),
+                "--data-root", str(root),
+                "--coverage-report", str(coverage),
+                "--delay", "0",
+                "--parser-commit", "p1",
+            ]
+            with unittest.mock.patch.object(data_sweep, "fetch_text", forbidden), unittest.mock.patch.object(sys, "argv", argv):
+                self.assertEqual(data_sweep.main(), 1)
+            report = json.loads(coverage.read_text(encoding="utf-8"))
+            self.assertTrue(report["prune_blocked"])
+            self.assertEqual(report["counts"]["pruned"], 0)
+            self.assertEqual(sorted(data_layer.load_manifest(root)["laws"]), ids)
+
+    def test_pruned_law_is_gone_from_from_data_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "data"
+            ids, pages, index = self._seed_ten(root)
+            kept, doomed = ids[:9], ids[9]
+            current = {law_id: index[law_id] for law_id in kept}
+            data_sweep.run_sweep(current, {}, root, mode="weekly", parser_commit="p1", delay=0, fetch_fn=fake_fetch(pages))
+            out = base / "site-data"
+            argv = ["build_static_api.py", "--from-data", "--data-root", str(root), "--out", str(out), "--delay", "0"]
+
+            def forbidden_fetch(url: str, timeout: int = 30):
+                raise AssertionError(f"network fetch attempted in --from-data mode: {url}")
+
+            with unittest.mock.patch.object(build_static_api, "fetch_text", forbidden_fetch), unittest.mock.patch.object(sys, "argv", argv):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = build_static_api.main()
+            self.assertEqual(code, 0)
+            health = json.loads((out / "api" / "health.json").read_text(encoding="utf-8"))
+            self.assertEqual((health["law_count"], health["expected_count"]), (9, 9))
+            self.assertTrue((out / "api" / "laws" / f"{kept[0]}.json").exists())
+            self.assertFalse((out / "api" / "laws" / f"{doomed}.json").exists())
+            index_doc = json.loads((out / "api" / "laws" / "index.json").read_text(encoding="utf-8"))
+            listed = {entry["id"] for entry in index_doc["laws"]}
+            self.assertNotIn(doomed, listed)
 
 
 class SweepFailureTest(unittest.TestCase):
