@@ -9,6 +9,7 @@ from parse_honbun import (
     appendix_table_key,
     build_resource_map,
     is_amendment_note,
+    is_external_resource_only,
     parse_honbun,
 )
 
@@ -751,3 +752,108 @@ class StructureBoundaryAndTableContextTest(unittest.TestCase):
         law = parse_honbun(html, law_id="r122RG00009997", source_url="https://example.test/9997.html")
         self.assertEqual(len(law["appendix_tables"]), 2)
         self.assertEqual(law["appendix_table_resource_index"], [None, 0])
+
+
+class FigureAppendixTest(unittest.TestCase):
+    """Issue #129: a figure_frame-only appendix gets an image resource."""
+
+    SOURCE_URL = "https://example.invalid/reiki_honbun/r122RG00000769.html"
+    FIGURE_LINE = (
+        '<div><div class="eline"><div id="e000002185" class="figure_frame cm">'
+        '<p><img src="word/r122IG00000126.jpg" alt="画像"/></p></div></div></div>'
+    )
+
+    def load_fixture(self, name: str) -> str:
+        return (Path(__file__).resolve().parent / "fixtures" / name).read_text(encoding="utf-8")
+
+    def parse_fixture(self, name: str) -> dict:
+        return parse_honbun(self.load_fixture(name), law_id="r122RG00000769", source_url=self.SOURCE_URL)
+
+    def parse_variant(self, old: str, new: str) -> dict:
+        html = self.load_fixture("figure_appendix_law.html")
+        variant = html.replace(old, new)
+        self.assertNotEqual(variant, html, "fixture replacement did not apply")
+        return parse_honbun(variant, law_id="r122RG00000769", source_url=self.SOURCE_URL)
+
+    def test_figure_only_appendix_gets_image_resource_and_external_warning(self) -> None:
+        law = self.parse_fixture("figure_appendix_law.html")
+        self.assertEqual(law["appendix_tables"][1], "別表第2(第20条関係)\n保存文書背表紙(例示)")
+        self.assertTrue(law["appendix_tables"][0].startswith("別表第1(第7条関係)"))
+        self.assertIn("永年保存", law["appendix_tables"][0])
+        self.assertEqual(len(law["resources"]), 1)
+        resource = law["resources"][0]
+        self.assertEqual(resource["label"], "別表第2(第20条関係)")
+        self.assertEqual(resource["kind"], "appendix")
+        self.assertEqual(resource["table_number"], 2)
+        self.assertEqual(resource["table_branch"], 0)
+        self.assertEqual(resource["href"], "")
+        self.assertEqual(resource["image_url"], "word/r122IG00000126.jpg")
+        self.assertEqual(resource["source_url"], self.SOURCE_URL)
+        self.assertEqual(law["appendix_table_resource_index"], [None, 0])
+        self.assertTrue(any(w.startswith("external_resource_only:別表第2") for w in law["parse_warnings"]))
+        self.assertFalse(any(w.startswith("figure_") for w in law["parse_warnings"]))
+
+    def test_article_body_figure_is_not_attached_to_any_appendix(self) -> None:
+        law = self.parse_fixture("figure_article_body_law.html")
+        self.assertEqual(law["resources"], [])
+        self.assertEqual(law["appendix_table_resource_index"], [None])
+        self.assertEqual(law["parse_warnings"], [])
+        self.assertIn("甲区域", law["appendix_tables"][0])
+        article = {a["label"]: a for a in law["articles"]}["第2条"]
+        self.assertIn("対象区域は、次の図のとおりとする。", article["text"])
+        self.assertIn("前項の図は、市役所に備え置く。", article["text"])
+
+    def test_multiple_figures_in_one_appendix_first_wins_and_rest_warn(self) -> None:
+        second = (
+            '<div><div class="eline"><div class="figure_frame cm">'
+            '<p><img src="word/r122IG00000999.jpg" alt="画像2"/></p></div></div></div>'
+        )
+        law = self.parse_variant(self.FIGURE_LINE, self.FIGURE_LINE + "\n" + second)
+        self.assertEqual(len(law["resources"]), 1)
+        self.assertEqual(law["resources"][0]["image_url"], "word/r122IG00000126.jpg")
+        self.assertEqual(law["appendix_table_resource_index"], [None, 0])
+        self.assertIn("figure_image_unattached:word/r122IG00000999.jpg", law["parse_warnings"])
+
+    def test_unresolved_figure_src_warns_and_creates_no_resource(self) -> None:
+        for src, expected in (
+            ("data:image/jpeg;base64,AAAA", "figure_image_unresolved:data:image/jpeg;base64,AAAA"),
+            ("https://example.invalid/x.jpg", "figure_image_unresolved:https://example.invalid/x.jpg"),
+        ):
+            with self.subTest(src=src):
+                law = self.parse_variant("word/r122IG00000126.jpg", src)
+                self.assertEqual(law["resources"], [])
+                self.assertEqual(law["appendix_table_resource_index"], [None, None])
+                self.assertIn(expected, law["parse_warnings"])
+        with self.subTest(src="(empty)"):
+            law = self.parse_variant(' src="word/r122IG00000126.jpg"', "")
+            self.assertEqual(law["resources"], [])
+            self.assertIn("figure_image_unresolved:(empty)", law["parse_warnings"])
+
+    def test_two_caption_lines_stay_complete_with_unverified_warning(self) -> None:
+        caption_line = '<div><div class="eline"><p><span id="e000002183" class="p cm">保存文書背表紙(例示)</span></p></div></div>'
+        extra = '<div><div class="eline"><p><span>補足説明の行である。</span></p></div></div>'
+        law = self.parse_variant(caption_line, caption_line + "\n" + extra)
+        self.assertEqual(law["appendix_table_resource_index"], [None, 0])
+        self.assertEqual(law["resources"][0]["image_url"], "word/r122IG00000126.jpg")
+        self.assertFalse(any(w.startswith("external_resource_only") for w in law["parse_warnings"]))
+        self.assertIn("figure_caption_lines_unverified:別表第2(第20条関係)", law["parse_warnings"])
+
+    def test_image_plus_real_table_stays_complete_but_keeps_resource(self) -> None:
+        table_line = '<div><div class="eline"><table><tr><th>区分</th></tr><tr><td>実表の値</td></tr></table></div></div>'
+        law = self.parse_variant("</div></div></div><!-- /本文 -->", table_line + "\n</div></div></div><!-- /本文 -->")
+        self.assertEqual(law["appendix_table_resource_index"], [None, 0])
+        self.assertEqual(law["resources"][0]["image_url"], "word/r122IG00000126.jpg")
+        self.assertIn("実表の値", law["appendix_tables"][1])
+        self.assertFalse(any(w.startswith("external_resource_only") for w in law["parse_warnings"]))
+
+    def test_unified_predicate_boundaries(self) -> None:
+        image = {"href": "", "image_url": "word/x.jpg"}
+        href_only = {"href": "word/x.rtf", "image_url": ""}
+        self.assertFalse(is_external_resource_only("別表第1\n本文", None, True))
+        self.assertTrue(is_external_resource_only("別表第1", href_only, False))
+        self.assertTrue(is_external_resource_only("別表第1", href_only, True))
+        self.assertFalse(is_external_resource_only("別表第1\nキャプション", href_only, True))
+        self.assertTrue(is_external_resource_only("別表第1\nキャプション", image, True))
+        self.assertFalse(is_external_resource_only("別表第1\nキャプション", image, False))
+        self.assertFalse(is_external_resource_only("別表第1\nキャプション\nもう1行", image, True))
+        self.assertTrue(is_external_resource_only("別表第1\n\n", image, True))

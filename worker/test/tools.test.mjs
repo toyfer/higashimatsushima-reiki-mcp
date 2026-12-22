@@ -444,6 +444,84 @@ test("get_toc/get_unit expose appendix styles with resolved form resources (#115
   }
 });
 
+test("figure-only appendix is external_resource_only with resolved image URL; styles keep legacy rule (#129)", async () => {
+  const figureLaw = {
+    ...SAMPLE_LAW,
+    id: "r122RG00000769",
+    source_url: "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00000769.html",
+    appendix_tables: [
+      "別表第1(第7条関係)\n区分\n保存期間\n永年保存\n永年",
+      "別表第2(第20条関係)\n保存文書背表紙(例示)",
+    ],
+    resources: [
+      {
+        label: "別表第2(第20条関係)",
+        kind: "appendix",
+        table_number: 2,
+        seq: 1,
+        href: "",
+        image_url: "word/r122IG00000126.jpg",
+      },
+    ],
+    appendix_table_resource_index: [null, 0],
+  };
+  const styleLaw = {
+    ...SAMPLE_LAW,
+    id: "r122RG00000022",
+    source_url: "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/r122RG00000022.html",
+    appendix_styles: ["様式第1号(第8条関係)\n申請者氏名"],
+    resources: [
+      { label: "様式第1号(第8条関係)", kind: "form", href: "word/form1.rtf", image_url: "word/form1s.png" },
+    ],
+    appendix_style_resource_index: [0],
+  };
+  const { impl } = pagesRouter({
+    "/api/laws/r122RG00000769.json": figureLaw,
+    "/api/laws/r122RG00000022.json": styleLaw,
+  });
+  const restore = mockFetch(impl);
+  try {
+    const unit = toolText(await callTool("get_unit", { law_id: figureLaw.id, kind: "appendix_table", n: 2 }));
+    assert.equal(unit.content_status, "external_resource_only");
+    assert.equal(unit.resource.href, "");
+    assert.equal(unit.resource.image_url, "word/r122IG00000126.jpg");
+    assert.equal(
+      unit.resource.image_full_url,
+      "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/word/r122IG00000126.jpg"
+    );
+
+    const inline = toolText(await callTool("get_unit", { law_id: figureLaw.id, kind: "appendix_table", n: 1 }));
+    assert.equal(inline.content_status, "complete");
+    assert.equal(inline.resource, null);
+
+    // lawUnits() path (single-law content search): appendix branch allows
+    // the one caption line when an image resource is assigned.
+    const hit = toolText(
+      await callTool("search_laws_by_content", { query: "保存文書背表紙", law_id: figureLaw.id })
+    );
+    assert.equal(hit.results[0].kind, "appendix_table");
+    assert.equal(hit.results[0].content_status, "external_resource_only");
+    assert.equal(
+      hit.results[0].resource.image_full_url,
+      "https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_honbun/word/r122IG00000126.jpg"
+    );
+
+    // Styles keep the legacy heading-only rule: heading + caption + an
+    // image-bearing resource is still complete, in both get_unit and
+    // the lawUnits() search path.
+    const styleUnit = toolText(await callTool("get_unit", { law_id: styleLaw.id, kind: "appendix_style", n: 1 }));
+    assert.equal(styleUnit.content_status, "complete");
+    assert.equal(styleUnit.resource.href, "word/form1.rtf");
+    const styleHit = toolText(
+      await callTool("search_laws_by_content", { query: "申請者氏名", law_id: styleLaw.id })
+    );
+    assert.equal(styleHit.results[0].kind, "appendix_style");
+    assert.equal(styleHit.results[0].content_status, "complete");
+  } finally {
+    restore();
+  }
+});
+
 test("get_article truncates a long available_labels list and points to get_toc (#115)", async () => {
   const many = {
     ...SAMPLE_LAW,

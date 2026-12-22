@@ -289,6 +289,48 @@ class ContentStatusTest(unittest.TestCase):
         none_chunks = chunk_law(none_mapped)
         self.assertTrue(all(c["content_status"] == "complete" and "resource" not in c for c in none_chunks))
 
+    def test_image_only_appendix_with_caption_is_external_resource_only(self):
+        # Issue #129: heading + one caption line + an image resource.
+        figure_law = law(
+            id="r122RG00000769",
+            title="東松島市文書管理規則",
+            appendix_tables=[
+                "別表第1(第7条関係)\n区分 保存期間",
+                "別表第2(第20条関係)\n保存文書背表紙(例示)",
+            ],
+            resources=[
+                {
+                    "label": "別表第2(第20条関係)",
+                    "kind": "appendix",
+                    "href": "",
+                    "image_url": "word/r122IG00000126.jpg",
+                }
+            ],
+            appendix_table_resource_index=[None, 0],
+        )
+        chunks = {c["label"]: c for c in chunk_law(figure_law) if c["kind"] == "appendix_table"}
+        flagged = chunks["別表第2(第20条関係)"]
+        self.assertEqual(flagged["content_status"], "external_resource_only")
+        self.assertEqual(flagged["resource"]["image_url"], "word/r122IG00000126.jpg")
+        self.assertEqual(flagged["resource"]["href"], "")
+        self.assertEqual(chunks["別表第1(第7条関係)"]["content_status"], "complete")
+        self.assertNotIn("resource", chunks["別表第1(第7条関係)"])
+
+        # Two caption lines stay complete even with an image resource, and a
+        # caption line with an href-only (no image) resource stays complete.
+        figure_law["appendix_tables"] = [
+            "別表第1(第7条関係)\n区分 保存期間",
+            "別表第2(第20条関係)\n保存文書背表紙(例示)\n補足説明",
+        ]
+        chunks = {c["label"]: c for c in chunk_law(figure_law) if c["kind"] == "appendix_table"}
+        self.assertEqual(chunks["別表第2(第20条関係)"]["content_status"], "complete")
+        self.assertNotIn("resource", chunks["別表第2(第20条関係)"])
+
+        figure_law["appendix_tables"][1] = "別表第2(第20条関係)\n保存文書背表紙(例示)"
+        figure_law["resources"] = [{"label": "別表第2(第20条関係)", "href": "word/x.rtf", "image_url": ""}]
+        chunks = {c["label"]: c for c in chunk_law(figure_law) if c["kind"] == "appendix_table"}
+        self.assertEqual(chunks["別表第2(第20条関係)"]["content_status"], "complete")
+
 
 if __name__ == "__main__":
     unittest.main()
