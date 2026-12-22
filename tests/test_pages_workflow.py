@@ -56,13 +56,67 @@ class WorkflowSecurityAndSafetyTest(unittest.TestCase):
 
     def test_daily_check_separates_permissions_and_hands_off_status(self) -> None:
         jobs_block = extract_top_level_block(self.daily, "jobs")
-        check_job, full_build_job = jobs_block.split("\n  full-build:", 1)
+        check_job, rest = jobs_block.split("\n  data-sweep:", 1)
+        sweep_job, publish_job = rest.split("\n  publish:", 1)
         self.assertNotIn("pages: write", check_job)
         self.assertNotIn("id-token: write", check_job)
-        for perm in ("actions: read", "pages: write", "id-token: write"):
-            self.assertIn(perm, full_build_job)
-        self.assertIn("status_artifact:", self.daily)
+        # The sweep caller carries only what the called data-sweep
+        # workflow needs to commit data; the publish caller mirrors
+        # the old full-build set pages.yml declares.
+        self.assertIn("contents: write", sweep_job)
+        self.assertNotIn("pages: write", sweep_job)
+        for perm in ("actions: read", "pages: write", "id-token: write", "contents: read"):
+            self.assertIn(perm, publish_job)
+        # pages.yml still accepts a status artifact input for manual
+        # callers, but the daily chain no longer hands one off.
         self.assertIn("status_artifact:", self.pages)
+        self.assertNotIn("status_artifact: reiki-status", self.daily)
+
+    def test_daily_chain_sweeps_then_renders_from_data(self) -> None:
+        # PR-B / review F3: on changed days only, daily-diff sweep
+        # first, then a from-data Pages render (fresh checkout sees
+        # the sweep's data commit). The fetch full-build call is gone.
+        self.assertIn("uses: ./.github/workflows/data-sweep.yml", self.daily)
+        self.assertLess(
+            self.daily.index("uses: ./.github/workflows/data-sweep.yml"),
+            self.daily.index("uses: ./.github/workflows/pages.yml"),
+        )
+        self.assertIn("mode: daily-diff", self.daily)
+        self.assertIn("from_data: true", self.daily)
+        self.assertNotIn("full_build: true", self.daily)
+        jobs_block = extract_top_level_block(self.daily, "jobs")
+        _check, rest = jobs_block.split("\n  data-sweep:", 1)
+        sweep_job, publish_job = rest.split("\n  publish:", 1)
+        self.assertIn("needs: check", sweep_job)
+        self.assertIn("needs: [check, data-sweep]", publish_job)
+        for job in (sweep_job, publish_job):
+            self.assertIn("needs.check.outputs.changed == 'true'", job)
+        # F3 stays visibly closed: quiet days are one city fetch (the
+        # menu check); collection happens only inside the called sweep.
+        self.assertIn("F3", self.daily)
+        self.assertIn("exactly one city fetch", self.daily)
+
+    def test_pages_scheduled_and_push_paths_render_from_data(self) -> None:
+        # PR-B: the guard emits an effective from_data per event --
+        # schedule and both builder-change push branches render from
+        # data; the build/collect steps consume the guard output
+        # (push/schedule events have no inputs).
+        self.assertGreaterEqual(self.pages.count('echo "from_data=true" >> "$GITHUB_OUTPUT"'), 5)
+        schedule_branch = re.search(
+            r'if \[ "\$EVENT_NAME" = "schedule" \]; then(.*?)\n\s*fi', self.pages, re.DOTALL
+        )
+        self.assertIsNotNone(schedule_branch)
+        self.assertIn('from_data=true', schedule_branch.group(1))
+        self.assertIn("steps.guard.outputs.from_data", self.pages)
+        self.assertIn("steps.guard.outputs.from_data != 'true'", self.pages)
+        # Weekly slot unchanged, 90 min after the sweep's 17:47 UTC.
+        self.assertIn("- cron: '17 19 * * 6'", self.pages)
+        # Push sample also renders from data; manual sample stays fetch.
+        self.assertIn("python scripts/build_static_api.py --from-data --data-root data --limit 5 --delay 0", self.pages)
+        # Manual dispatch inputs still work (from_data default false).
+        on_block = extract_top_level_block(self.pages, "on")
+        self.assertIn("from_data:", on_block)
+        self.assertIn("default: false", on_block)
 
     def test_pages_from_data_deploys_via_explicit_call_not_push_paths(self) -> None:
         # DESIGN D6: data commits deploy via explicit workflow_call with
