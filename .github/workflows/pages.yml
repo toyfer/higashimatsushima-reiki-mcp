@@ -2,14 +2,22 @@ name: Deploy static ordinance API to GitHub Pages
 
 # Three automated paths reach the published API without a manual dispatch
 # (issue #66):
-#   1. push to main that touches the parser/index/builder scripts -> full build
-#      so a merged fix reaches Pages immediately.
-#   2. workflow_call from daily-reiki-check.yml when the city site changed.
-#   3. a weekly schedule as insurance for body-only replacements that keep the
-#      menu hash and 内容現在日 unchanged.
+#   1. push to main that touches the parser/index/builder scripts -> full
+#      from-data render (PR-B: the fetch build retires) so a merged fix
+#      reaches Pages immediately.
+#   2. workflow_call from daily-reiki-check.yml when the city site
+#      changed; the daily chain sweeps first, then calls this workflow
+#      with from_data: true.
+#   3. a weekly schedule (Sat 19:17 UTC, 90 min after the weekly data
+#      sweep) as a from-data insurance render: it publishes whatever
+#      the data layer holds, including body-only revisions the weekly
+#      sweep recorded, with no city fetch.
 # A push that only refreshes data/status/latest.json still runs the cheap
-# sample path, and the fail-closed guard below still refuses to downgrade a
-# larger published API with the 5-law sample.
+# sample path (rendered from data on push: push paths never fetch
+# bodies), and the fail-closed guard below still refuses to downgrade a
+# larger published API with the 5-law sample. Manual dispatch keeps
+# working as before: full_build=true without from_data still fetches,
+# and from_data defaults to false there.
 on:
   push:
     branches: [main]
@@ -24,8 +32,11 @@ on:
       - 'data/status/latest.json'
       - '.github/workflows/pages.yml'
   schedule:
-    # Sunday 04:17 JST (Saturday 19:17 UTC): weekly insurance build, one hour
-    # after the daily check, so the two never queue behind each other.
+    # Sunday 04:17 JST (Saturday 19:17 UTC): weekly insurance render, 90
+    # minutes after the weekly data sweep (Sat 17:47 UTC) so the sweep's
+    # data commit is in place. From-data only (see the guard): if the
+    # sweep is delayed past this slot the render simply republishes the
+    # previous data commit and the next sweep catches up.
     - cron: '17 19 * * 6'
   workflow_dispatch:
     inputs:
@@ -44,6 +55,11 @@ on:
         required: false
         default: false
         type: boolean
+      checkout_ref:
+        description: 'Branch, tag or SHA to check out instead of the triggering event ref/SHA. Empty (default) keeps the actions/checkout default for the event'
+        required: false
+        default: ''
+        type: string
       delay_seconds:
         description: 'Delay between ordinance page fetches'
         required: true
@@ -71,6 +87,11 @@ on:
         required: false
         default: false
         type: boolean
+      checkout_ref:
+        description: 'Branch, tag or SHA to check out instead of the caller event ref/SHA (a reusable call sees the caller github context). Empty (default) keeps the actions/checkout default; the daily chain passes its branch ref so the publish checkout lands on the sweep commit just pushed'
+        required: false
+        default: ''
+        type: string
       delay_seconds:
         description: 'Delay between ordinance page fetches'
         required: false
@@ -102,10 +123,28 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
+          # H1: a reusable call's github context is the caller's, so with
+          # no ref the checkout defaults to the caller event's ref/SHA --
+          # on the daily chain the pre-sweep commit, not the data commit
+          # the sweep job just pushed. checkout_ref (empty by default,
+          # which is actions/checkout's own default: the triggering
+          # event ref/SHA) overrides that; the daily chain passes the
+          # branch ref, and fetch-depth: 0 then lands on its current tip.
+          ref: ${{ inputs.checkout_ref }}
           # Full history: a merged pull request makes github.event.before the
           # tip of the previous branch tip, which can be many commits back, and
           # a shallow clone would make the diff below silently skip the build.
           fetch-depth: 0
+
+      # Record the commit actually checked out. github.sha is the caller
+      # event's SHA in a reusable call, which differs from HEAD exactly
+      # when checkout_ref is set, so BUILD_COMMIT and the guard's HEAD
+      # must come from the checkout itself. When checkout_ref is unset
+      # the checkout defaults to the event SHA, so HEAD == github.sha
+      # and every existing path is unchanged.
+      - name: Record checked-out commit
+        id: checkout_head
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -124,7 +163,7 @@ jobs:
           FROM_DATA: ${{ inputs.from_data }}
           CACHE_BUSTER: ${{ github.run_id }}-${{ github.run_attempt }}
           BEFORE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ steps.checkout_head.outputs.sha }}
         run: |
           # Issues #27/#29/#33: fail closed whenever the published state cannot
           # be established, including manual runs. Only an explicit
@@ -140,14 +179,29 @@ jobs:
           # its own. The change is detected here from the pushed diff instead of
           # the workflow path filter, which cannot distinguish a script edit from
           # a status-only update.
+          # Every exit path below also emits from_data (the effective
+          # render source): the build/collect/sample steps consume the
+          # guard output because push and schedule events have no
+          # inputs to read. PR-B: scheduled and push paths always
+          # render from data (fetch-build retired there); only an
+          # explicit manual dispatch/call may still fetch bodies.
           if [ "$EVENT_NAME" = "schedule" ]; then
             echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "from_data=true" >> "$GITHUB_OUTPUT"
             echo "skip_sample=false" >> "$GITHUB_OUTPUT"
-            echo "scheduled full build"
+            echo "scheduled from-data render (weekly sweep landed 90 min earlier)"
             exit 0
           fi
           if { [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]; } && [ "$FULL_BUILD" = "true" ]; then
             echo "mode=full" >> "$GITHUB_OUTPUT"
+            # A caller may combine full_build with from_data (the daily
+            # chain passes full_build=false + from_data=true instead);
+            # honour the explicit from_data either way.
+            if [ "$FROM_DATA" = "true" ]; then
+              echo "from_data=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "from_data=false" >> "$GITHUB_OUTPUT"
+            fi
             echo "skip_sample=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -156,6 +210,7 @@ jobs:
           # even when full_build was left false.
           if { [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]; } && [ "$FROM_DATA" = "true" ]; then
             echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "from_data=true" >> "$GITHUB_OUTPUT"
             echo "skip_sample=false" >> "$GITHUB_OUTPUT"
             echo "explicit from-data build requested; using full build"
             exit 0
@@ -169,8 +224,9 @@ jobs:
               scripts/daily_check.py \
               scripts/reiki_common.py | grep -q .; then
               echo "mode=full" >> "$GITHUB_OUTPUT"
+              echo "from_data=true" >> "$GITHUB_OUTPUT"
               echo "skip_sample=false" >> "$GITHUB_OUTPUT"
-              echo "builder or parser changed; using full build"
+              echo "builder or parser changed; using full from-data build"
               exit 0
             fi
           fi
@@ -205,8 +261,9 @@ jobs:
               scripts/daily_check.py \
               scripts/reiki_common.py | grep -q .; then
               echo "mode=full" >> "$GITHUB_OUTPUT"
+              echo "from_data=true" >> "$GITHUB_OUTPUT"
               echo "skip_sample=false" >> "$GITHUB_OUTPUT"
-              echo "builder or parser changed since the published build; using full build"
+              echo "builder or parser changed since the published build; using full from-data build"
               exit 0
             fi
           fi
@@ -214,15 +271,25 @@ jobs:
             if { [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]; } && [ "$ALLOW_SAMPLE_OVERWRITE" = "true" ]; then
               echo "::warning::Published API already has $published_count laws. allow_sample_overwrite=true was set explicitly, so this manual sample run will overwrite it with 5 laws."
               echo "mode=sample" >> "$GITHUB_OUTPUT"
+              echo "from_data=false" >> "$GITHUB_OUTPUT"
               echo "skip_sample=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "from_data=false" >> "$GITHUB_OUTPUT"
             echo "skip_sample=true" >> "$GITHUB_OUTPUT"
             echo "::warning::Published API already has $published_count laws. Skipping sample deploy to avoid downgrading it. Run this workflow manually with full_build=true to refresh the full API, or set allow_sample_overwrite=true to intentionally overwrite with the 5-law sample."
             exit 0
           fi
           echo "mode=sample" >> "$GITHUB_OUTPUT"
+          # PR-B: a push-triggered sample renders from data (push paths
+          # fetch no bodies); a manual dispatch sample keeps the
+          # existing fetch-sample behaviour.
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "from_data=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "from_data=false" >> "$GITHUB_OUTPUT"
+          fi
           echo "skip_sample=false" >> "$GITHUB_OUTPUT"
 
       - name: Restore status from the calling workflow
@@ -243,8 +310,10 @@ jobs:
       - name: Collect ordinance index
         # Skipped when the caller already crawled the index pages and handed
         # over the fresh status file, so a changed day does not crawl 74 pages
-        # twice and never builds from the pre-commit status.
-        if: steps.guard.outputs.mode == 'full' && inputs.status_artifact == '' && inputs.from_data != true
+        # twice and never builds from the pre-commit status. Also skipped
+        # for every from-data render (the guard's effective from_data,
+        # which covers push/schedule events that have no inputs).
+        if: steps.guard.outputs.mode == 'full' && inputs.status_artifact == '' && steps.guard.outputs.from_data != 'true'
         run: python scripts/daily_check.py --mode collect --delay 0.35
 
       - name: Build full static API
@@ -253,8 +322,11 @@ jobs:
           # push and schedule events have no inputs, so the fallback is required
           # or the empty string reaches --delay and the script exits at once.
           BUILD_DELAY: ${{ inputs.delay_seconds || '0.35' }}
-          BUILD_COMMIT: ${{ github.sha }}
-          FROM_DATA: ${{ inputs.from_data || 'false' }}
+          BUILD_COMMIT: ${{ steps.checkout_head.outputs.sha }}
+          # Effective render source: an explicit call/dispatch input
+          # wins, otherwise the guard's per-event decision (scheduled
+          # and push full builds are always from-data, PR-B).
+          FROM_DATA: ${{ inputs.from_data || steps.guard.outputs.from_data || 'false' }}
         run: |
           if [ "$FROM_DATA" = "true" ]; then
             python scripts/build_static_api.py --from-data --data-root data --delay 0 --fail-on-error
@@ -266,8 +338,14 @@ jobs:
         if: steps.guard.outputs.mode == 'sample' && steps.index_changed.outputs.changed == 'true'
         env:
           BUILD_DELAY: ${{ inputs.delay_seconds || '0.35' }}
-          BUILD_COMMIT: ${{ github.sha }}
-        run: python scripts/build_static_api.py --limit 5 --delay "$BUILD_DELAY"
+          BUILD_COMMIT: ${{ steps.checkout_head.outputs.sha }}
+          FROM_DATA: ${{ steps.guard.outputs.from_data || 'false' }}
+        run: |
+          if [ "$FROM_DATA" = "true" ]; then
+            python scripts/build_static_api.py --from-data --data-root data --limit 5 --delay 0
+          else
+            python scripts/build_static_api.py --limit 5 --delay "$BUILD_DELAY"
+          fi
 
       - name: Skip deployment notice
         if: steps.guard.outputs.mode == 'skip'

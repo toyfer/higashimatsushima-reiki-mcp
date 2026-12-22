@@ -33,8 +33,9 @@ jobs:
     name: Check ordinance pages
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Issue #66: the reusable full-build job below decides from these outputs
-    # whether the city site really changed, so no crawl happens on a quiet day.
+    # Issue #66: the reusable sweep/publish jobs below decide from these
+    # outputs whether the city site really changed, so no crawl happens
+    # on a quiet day.
     outputs:
       changed: ${{ steps.check.outputs.changed }}
       current_date: ${{ steps.check.outputs.current_date }}
@@ -201,26 +202,50 @@ jobs:
             }
 
   # Issue #66: GitHub does not start on: push workflows from a push made with
-  # GITHUB_TOKEN, so a status commit could never reach Pages on its own. The
-  # reusable workflow is called directly instead, and only when the menu page
-  # really changed. Quiet days stay at one request to the city site.
-  full-build:
-    name: Full build and deploy after a change
+  # GITHUB_TOKEN, so a status/data commit could never reach Pages on its
+  # own. The reusable workflows are called directly instead, and only
+  # when the menu page really changed.
+  #
+  # PR-B (step 5, closes review F3): the old full-build job (a fetch
+  # build crawling every body on changed days) is retired. On a changed
+  # day this chain first calls data-sweep.yml in daily-diff mode, then
+  # calls pages.yml with from_data: true and checkout_ref set to this
+  # run's branch ref (github.ref_name), so the publish checkout lands
+  # on the sweep's just-pushed data commit and renders offline -- a
+  # reusable call's checkout otherwise defaults to the caller event's
+  # pre-sweep commit. Index collection on a changed day runs twice:
+  # the check job above collects once for its status/issue outputs,
+  # and the called sweep collects again. Quiet days stay exactly one city fetch
+  # (the menu check in the check job above): no index crawl, no body
+  # fetch (F3 visibly closed).
+  data-sweep:
+    name: Sweep changed laws into the data layer
     needs: check
+    if: needs.check.outputs.changed == 'true'
+    permissions:
+      # The called sweep commits data/laws + manifest; a called
+      # workflow cannot exceed the caller's permissions.
+      contents: write
+    uses: ./.github/workflows/data-sweep.yml
+    with:
+      mode: daily-diff
+
+  publish:
+    name: Render and deploy from stored data
+    needs: [check, data-sweep]
     if: needs.check.outputs.changed == 'true'
     permissions:
       contents: read
       pages: write
       id-token: write
-      # pages.yml downloads the status artifact passed by this job; a called
-      # workflow cannot exceed the caller's permissions, so this is required
-      # (issue #80).
+      # Required by pages.yml (issue #80 pattern): keep the caller's
+      # grant at least the called workflow's declared set.
       actions: read
     uses: ./.github/workflows/pages.yml
     with:
-      full_build: true
+      from_data: true
+      full_build: false
       allow_sample_overwrite: false
-      delay_seconds: '0.35'
-      # Hand the crawl result from this run to the build so the index pages are
-      # not fetched a second time and the build reads the fresh status file.
-      status_artifact: reiki-status-${{ github.run_id }}
+      # needs ordering guarantees the sweep above has finished, so the
+      # branch tip is the sweep's data commit (H1).
+      checkout_ref: ${{ github.ref_name }}

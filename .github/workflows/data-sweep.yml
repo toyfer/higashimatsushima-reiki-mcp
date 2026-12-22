@@ -1,11 +1,24 @@
 name: Data sweep (fetch and store ordinance bodies)
 
-# Design step 5 PR-A: dispatch-only fetch -> changed-only store sweep.
-# This workflow only records a data commit (data/laws/** +
-# data/manifest.json); it publishes nothing (visibility rewiring is
-# PR-B, after backfill equivalence is verified) and it has no schedule.
-# A push made with GITHUB_TOKEN does not trigger other workflows, so
-# nothing downstream runs from the data commit by itself.
+# Design step 5: fetch -> changed-only store sweep. This workflow
+# only records a data commit (data/laws/** + data/manifest.json); it
+# publishes nothing. A push made with GITHUB_TOKEN does not trigger
+# other workflows, so nothing downstream runs from the data commit by
+# itself -- callers chain the publish explicitly (daily-reiki-check).
+#
+# Triggers (PR-B rewiring, DESIGN D4 tiers):
+# - workflow_dispatch: manual weekly or daily-diff run.
+# - workflow_call: daily-reiki-check calls daily-diff on changed days
+#   only (quiet days never reach this workflow, so its index
+#   collection -- which runs unconditionally once called -- is gated
+#   by the caller's menu check; review F3 stays closed). On a changed
+#   day that collection is the second one: the caller's check job has
+#   already collected the index once for its status/issue outputs;
+#   quiet days collect nowhere.
+# - schedule: weekly full sweep (Sat 17:47 UTC = Sun 02:47 JST), 90
+#   minutes before the Pages weekly from-data render and clear of
+#   the daily check's 18:17 UTC slot. Schedule events carry no
+#   inputs, so the mode expressions below fall back to weekly.
 
 on:
   workflow_dispatch:
@@ -18,6 +31,15 @@ on:
         options:
           - weekly
           - daily-diff
+  workflow_call:
+    inputs:
+      mode:
+        description: 'weekly fetches every indexed law and prunes index-absent laws; daily-diff fetches only new/retitled/moved/manifest-missing laws and never prunes'
+        required: false
+        default: weekly
+        type: string
+  schedule:
+    - cron: '47 17 * * 6'
 
 permissions:
   contents: write
@@ -64,7 +86,8 @@ jobs:
       - name: Run data sweep
         id: sweep
         env:
-          SWEEP_MODE: ${{ inputs.mode }}
+          # Schedule runs have no inputs; they are always weekly.
+          SWEEP_MODE: ${{ inputs.mode || 'weekly' }}
         run: |
           driver_exit=0
           if [ "$SWEEP_MODE" = "daily-diff" ]; then
@@ -78,7 +101,7 @@ jobs:
         id: counts
         if: always()
         env:
-          SWEEP_MODE: ${{ inputs.mode }}
+          SWEEP_MODE: ${{ inputs.mode || 'weekly' }}
         run: |
           python3 - <<'PY'
           import json
@@ -96,6 +119,7 @@ jobs:
               coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
           counts = coverage.get("counts") or {}
           stored = int(counts.get("stored") or 0)
+          pruned = int(counts.get("pruned") or 0)
           failed = int(counts.get("failed") or 0)
 
           pre_path = pathlib.Path("pre-run-manifest.json")
@@ -106,6 +130,8 @@ jobs:
               else {"laws": {}, "parser_commit": "", "schema_version": 1}
           )
           post = json.loads(post_path.read_text(encoding="utf-8")) if post_path.exists() else pre
+          # -D in the commit message is derived from the manifest diff
+          # (weekly prunes surface here as deletions), per DESIGN sec. 5.
           diff_counts = data_layer.diff_manifests(pre, post)["counts"]
           added = int(diff_counts.get("added") or 0)
           deleted = int(diff_counts.get("deleted") or 0)
@@ -122,6 +148,7 @@ jobs:
           message = f"data: {trigger} {date} — +{added}/-{deleted}/~{changed} laws (source-only {source_only}, text {text}), parser {parser_sha7}, schema v{schema}"
           outputs = {
               "stored": str(stored),
+              "pruned": str(pruned),
               "failed": str(failed),
               "commit_message": message,
           }
@@ -131,8 +158,16 @@ jobs:
           print(message)
           PY
 
+      # Validate/commit run when anything changed in the data tree:
+      # stored laws, or a prune-only week (every remaining law
+      # unchanged, deletions only). A shrink-guard-blocked run stores
+      # and prunes nothing, so both gates stay closed there. The
+      # previous-manifest count-drop guard inside validate is kept:
+      # the PR-B shrink guard (90% of corpus, complementary to the
+      # 10% drop limit) attests weekly deletions, so guard-passing
+      # prunes cannot trip it, while unattested mass drops still do.
       - name: Validate stored data
-        if: steps.counts.outputs.stored != '' && steps.counts.outputs.stored != '0'
+        if: (steps.counts.outputs.stored != '' && steps.counts.outputs.stored != '0') || (steps.counts.outputs.pruned != '' && steps.counts.outputs.pruned != '0')
         run: |
           args=(validate --data-root data)
           if [ -f pre-run-manifest.json ]; then
@@ -141,7 +176,7 @@ jobs:
           python scripts/data_layer.py "${args[@]}"
 
       - name: Commit and push data changes
-        if: steps.counts.outputs.stored != '' && steps.counts.outputs.stored != '0'
+        if: (steps.counts.outputs.stored != '' && steps.counts.outputs.stored != '0') || (steps.counts.outputs.pruned != '' && steps.counts.outputs.pruned != '0')
         env:
           COMMIT_MESSAGE: ${{ steps.counts.outputs.commit_message }}
           REF_NAME: ${{ github.ref_name }}
@@ -150,6 +185,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Commit scope is exactly the data paths; the collected
           # status file stays owned by the daily check workflow.
+          # A pathspec add also stages deletions under data/laws
+          # (weekly prunes).
           git add data/laws data/manifest.json
           if git diff --cached --quiet; then
             echo "No data changes to commit."

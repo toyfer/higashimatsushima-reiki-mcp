@@ -39,12 +39,13 @@ never aborts the batch.
 
 The coverage report is written as JSON to ``--coverage-report``:
 ``{"mode", "parser_commit", "counts": {"index_total", "selected",
-"stored", "unchanged", "failed", "skipped"}, "laws": [{"id",
-"outcome": "stored"|"unchanged"|"failed"|"skipped", "reason",
-"selection_reason"}, ...]}`` in index order. A summary line is
-printed to stdout. Exit code is nonzero (1) iff any law failed;
-usage/configuration errors (missing or empty index, unresolvable
-parser commit) exit 2 before any fetch.
+"stored", "unchanged", "pruned", "failed", "skipped"}, "laws": [{"id",
+"outcome": "stored"|"unchanged"|"failed"|"skipped"|"pruned", "reason",
+"selection_reason"}, ...]}`` in index order, followed by any pruned
+(index-absent) laws. A summary line is printed to stdout. Exit code
+is nonzero (1) iff any law failed or pruning was blocked by the
+shrink guard; usage/configuration errors (missing or empty index,
+unresolvable parser commit) exit 2 before any fetch.
 
 ``parser_commit`` for the manifest comes from the checkout's git HEAD
 (``git rev-parse HEAD`` in ``--repo-root``, default the repository
@@ -53,9 +54,14 @@ CI, so the digest is wired explicitly and never a hand-typed
 constant. ``--parser-commit`` exists only as an explicit override for
 tests/local runs.
 
-Deletion is out of scope for this driver: laws absent from the index
-are not fetched, pruned or reported (the backfill/PR-B step owns the
-deletion policy; see ``store_sweep_laws``).
+Deletion (PR-B): in weekly mode only, after storing, manifest entries
+absent from the freshly collected full index are pruned (files +
+entry removed, reported ``pruned``; see ``store_sweep_laws``).
+Daily-diff never prunes. Fail-closed shrink guard: a weekly index
+implausibly smaller than the stored corpus (see
+``data_layer.PRUNE_SHRINK_THRESHOLD``) prunes and stores nothing and
+fails the run before any fetch -- a truncated crawl must never nuke
+the corpus.
 
 Stdlib only. No city-site fetch happens in tests: ``fetch_text`` is
 injected/mocked there.
@@ -74,7 +80,14 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from daily_check import fetch_text  # noqa: E402  (patched in tests as data_sweep.fetch_text)
-from data_layer import SAFE_ID_RE, load_manifest, store_sweep_laws  # noqa: E402
+from data_layer import (  # noqa: E402
+    PRUNE_SHRINK_THRESHOLD,
+    SAFE_ID_RE,
+    SweepShrinkGuardError,
+    load_manifest,
+    prune_shrink_guard_tripped,
+    store_sweep_laws,
+)
 
 DEFAULT_DELAY_SECONDS = 0.35
 
@@ -199,6 +212,36 @@ def run_sweep(
     fetch = fetch_fn or fetch_text
     manifest_ids = set((load_manifest(Path(data_root)).get("laws") or {}).keys())
     selected = select_laws(mode, current, previous, manifest_ids)
+    if mode == "weekly" and prune_shrink_guard_tripped(len(current), len(manifest_ids)):
+        # Fail-closed shrink guard (PR-B): the collected index is
+        # implausibly smaller than the stored corpus -- treat it as a
+        # truncated crawl, not a mass repeal. Fetch and store nothing,
+        # prune nothing, and report a blocked run (main exits 1; the
+        # workflow's stored/pruned commit gates stay closed).
+        blocked: list[dict[str, str]] = [
+            {"id": law_id, "outcome": "skipped", "reason": "shrink_guard_blocked", "selection_reason": selected.get(law_id, "")}
+            for law_id in current
+        ]
+        return {
+            "mode": mode,
+            "parser_commit": parser_commit,
+            "prune_blocked": True,
+            "shrink_guard": {
+                "index_total": len(current),
+                "manifest_count": len(manifest_ids),
+                "threshold": PRUNE_SHRINK_THRESHOLD,
+            },
+            "counts": {
+                "index_total": len(current),
+                "selected": len(selected),
+                "stored": 0,
+                "unchanged": 0,
+                "pruned": 0,
+                "failed": 0,
+                "skipped": len(current),
+            },
+            "laws": blocked,
+        }
     outcomes: dict[str, dict[str, str]] = {}
     fetches: list[dict[str, Any]] = []
     for law_id, reason in selected.items():
@@ -229,18 +272,38 @@ def run_sweep(
                 "source_url": url,
             }
         )
-    if fetches:
-        store_report = store_sweep_laws(
-            Path(data_root),
-            fetches,
-            parser_commit=parser_commit,
-            menu_sha256=menu_sha256,
-            content_current_date=content_current_date,
-        )
+    prune_blocked = False
+    if fetches or mode == "weekly":
+        # Weekly mode always reaches the store (even with no successful
+        # fetches) so index-attested pruning still runs; the shrink
+        # guard inside the store re-checks fail-closed before writing.
+        try:
+            store_report = store_sweep_laws(
+                Path(data_root),
+                fetches,
+                parser_commit=parser_commit,
+                menu_sha256=menu_sha256,
+                content_current_date=content_current_date,
+                prune_index_ids=set(current.keys()) if mode == "weekly" else None,
+            )
+        except SweepShrinkGuardError:
+            # Defense in depth: the pre-fetch check above already
+            # refuses this, but a corpus changed under the driver must
+            # still not prune or store.
+            prune_blocked = True
+            store_report = {"stored": [], "unchanged": [], "pruned": [], "failed": []}
     else:
         # Nothing fetched (all selected failed/invalid, or none
-        # selected): do not touch the data tree at all.
-        store_report = {"stored": [], "unchanged": [], "failed": []}
+        # selected): do not touch the data tree at all. Daily-diff
+        # never prunes, so there is nothing else to do.
+        store_report = {"stored": [], "unchanged": [], "pruned": [], "failed": []}
+    if prune_blocked:
+        for law_id in (entry["id"] for entry in fetches):
+            outcomes[law_id] = {
+                "outcome": "skipped",
+                "reason": "shrink_guard_blocked",
+                "selection_reason": selected.get(law_id, ""),
+            }
     stored_ids = set(store_report["stored"])
     unchanged_ids = set(store_report["unchanged"])
     # store_sweep_laws keys outcomes by law id; map its entries back.
@@ -264,6 +327,7 @@ def run_sweep(
         "selected": len(selected),
         "stored": 0,
         "unchanged": 0,
+        "pruned": 0,
         "failed": 0,
         "skipped": 0,
     }
@@ -275,12 +339,26 @@ def run_sweep(
         entry = {"id": law_id, **entry}
         counts[entry["outcome"]] += 1
         laws_report.append(entry)
-    return {
+    # Pruned laws are absent from the index by definition, so they
+    # cannot appear in index order above; append them after it.
+    for law_id in store_report.get("pruned") or []:
+        entry = {"id": law_id, "outcome": "pruned", "reason": "absent_from_index", "selection_reason": ""}
+        counts["pruned"] += 1
+        laws_report.append(entry)
+    report: dict[str, Any] = {
         "mode": mode,
         "parser_commit": parser_commit,
         "counts": counts,
         "laws": laws_report,
     }
+    if prune_blocked:
+        report["prune_blocked"] = True
+        report["shrink_guard"] = {
+            "index_total": len(current),
+            "manifest_count": len(manifest_ids),
+            "threshold": PRUNE_SHRINK_THRESHOLD,
+        }
+    return report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -331,10 +409,10 @@ def main(argv: list[str] | None = None) -> int:
     counts = report["counts"]
     print(
         f"sweep mode={args.mode} selected={counts['selected']} stored={counts['stored']} "
-        f"unchanged={counts['unchanged']} failed={counts['failed']} skipped={counts['skipped']} "
-        f"coverage={args.coverage_report}"
+        f"unchanged={counts['unchanged']} pruned={counts.get('pruned', 0)} failed={counts['failed']} "
+        f"skipped={counts['skipped']} coverage={args.coverage_report}"
     )
-    return 1 if counts["failed"] else 0
+    return 1 if counts["failed"] or report.get("prune_blocked") else 0
 
 
 if __name__ == "__main__":

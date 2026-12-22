@@ -13,18 +13,43 @@ def extract_top_level_block(text: str, key: str) -> str:
 
 
 class DataSweepWorkflowTest(unittest.TestCase):
-    """Step 5 PR-A workflow contract, in the test_pages_workflow style."""
+    """Step 5 workflow contract (PR-A sweep + PR-B rewiring)."""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.sweep = SWEEP.read_text(encoding="utf-8")
         cls.on_block = extract_top_level_block(cls.sweep, "on")
 
-    def test_dispatch_only_no_schedule_no_push(self) -> None:
+    def test_trigger_set_is_dispatch_call_and_weekly_schedule_no_push(self) -> None:
+        # PR-B: manual dispatch + reusable call (daily chain) + the
+        # weekly full-sweep schedule; never a push trigger (data
+        # commits are made by this workflow itself, D6).
         self.assertIn("workflow_dispatch:", self.on_block)
-        for forbidden in ("schedule:", "push:", "pull_request"):
+        self.assertIn("workflow_call:", self.on_block)
+        self.assertIn("schedule:", self.on_block)
+        for forbidden in ("push:", "pull_request"):
             self.assertNotIn(forbidden, self.on_block)
-        self.assertIsNone(re.search(r"^\s*schedule\s*:", self.sweep, re.MULTILINE))
+
+    def test_changed_day_collection_is_second_not_only_collection(self) -> None:
+        # L2 (wording): on a changed day the caller's check job has
+        # already collected the index once for its status/issue
+        # outputs, so this sweep's collection is the second; quiet
+        # days never reach this workflow and collect nowhere.
+        self.assertIn("already collected the index once for its status/issue outputs", self.sweep)
+        self.assertIn("quiet days collect nowhere", self.sweep)
+
+    def test_weekly_schedule_slot(self) -> None:
+        # DESIGN-era wiring (PR-B): Sat 17:47 UTC, 90 min before the
+        # Pages weekly render, clear of the daily check's 18:17 UTC.
+        self.assertIn("- cron: '47 17 * * 6'", self.on_block)
+
+    def test_call_mode_input_and_schedule_weekly_fallback(self) -> None:
+        self.assertIn("workflow_call:", self.on_block)
+        call_block = self.on_block.split("workflow_call:", 1)[1].split("schedule:", 1)[0]
+        self.assertIn("mode:", call_block)
+        # Schedule events carry no inputs: both mode consumers fall
+        # back to weekly explicitly.
+        self.assertGreaterEqual(self.sweep.count("${{ inputs.mode || 'weekly' }}"), 2)
 
     def test_mode_input_is_weekly_or_daily_diff(self) -> None:
         self.assertIn("mode:", self.on_block)
@@ -58,6 +83,21 @@ class DataSweepWorkflowTest(unittest.TestCase):
         commit_at = self.sweep.index("git commit -m")
         self.assertLess(validate_at, commit_at)
         self.assertIn("steps.counts.outputs.stored", self.sweep)
+
+    def test_validate_and_commit_gate_includes_pruned(self) -> None:
+        # PR-B prune-only weeks (stored=0, pruned>0) must still
+        # validate and commit their deletions; a shrink-guard-blocked
+        # run (stored=0, pruned=0) keeps both gates closed.
+        self.assertIn('"pruned": str(pruned)', self.sweep)
+        self.assertIn("steps.counts.outputs.pruned", self.sweep)
+        gate = "steps.counts.outputs.pruned != '' && steps.counts.outputs.pruned != '0'"
+        self.assertGreaterEqual(self.sweep.count(gate), 2)
+
+    def test_commit_message_minus_d_derived_from_manifest_diff(self) -> None:
+        # The -D count comes from diff_manifests(pre, post) deletions,
+        # so weekly prunes surface without extra plumbing.
+        self.assertIn('data_layer.diff_manifests(pre, post)["counts"]', self.sweep)
+        self.assertIn('diff_counts.get("deleted")', self.sweep)
 
     def test_commit_scope_is_only_the_data_paths(self) -> None:
         self.assertIn("git add data/laws data/manifest.json", self.sweep)
@@ -97,7 +137,9 @@ class DataSweepWorkflowTest(unittest.TestCase):
         self.assertIn('echo "driver_exit=$driver_exit" >> "$GITHUB_OUTPUT"', self.sweep)
 
     def test_workflow_publishes_nothing(self) -> None:
-        for forbidden in ("upload-pages-artifact", "deploy-pages", "pages.yml", "workflow_call"):
+        # It declares its own workflow_call trigger (PR-B daily
+        # chain), but it never calls another workflow or publishes.
+        for forbidden in ("upload-pages-artifact", "deploy-pages", "uses: ./.github/workflows/pages.yml"):
             self.assertNotIn(forbidden, self.sweep)
 
 
