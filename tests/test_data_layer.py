@@ -185,6 +185,42 @@ class ValidateTest(unittest.TestCase):
             self.assertIn("unsupported_schema_version:99", problems)
             self.assertIn("missing_law_json:r122RG00000001", problems)
 
+    def test_empty_or_missing_parser_commit_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            manifest = data_layer.load_manifest(root)
+            manifest["parser_commit"] = ""
+            data_layer.save_manifest(root, manifest)
+            self.assertIn("empty_parser_commit", data_layer.validate_data(root))
+
+            manifest = data_layer.load_manifest(root)
+            del manifest["parser_commit"]
+            data_layer.save_manifest(root, manifest)
+            self.assertIn("missing_parser_commit", data_layer.validate_data(root))
+
+    def test_empty_wire_sha256_and_fetched_at_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            manifest = data_layer.load_manifest(root)
+            manifest["laws"]["r122RG00000001"]["wire_sha256"] = ""
+            manifest["laws"]["r122RG00000002"]["fetched_at"] = ""
+            data_layer.save_manifest(root, manifest)
+            problems = data_layer.validate_data(root)
+            self.assertIn("empty_wire_sha256:r122RG00000001", problems)
+            self.assertIn("empty_fetched_at:r122RG00000002", problems)
+
+    def test_stored_tuple_missing_wire_fetched_and_parser_commit_fails_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            fetch = fetch_for("r122RG00000001", make_page("A", "a。"))
+            fetch["wire_sha256"] = ""
+            fetch["fetched_at"] = ""
+            data_layer.store_laws(root, [fetch])
+            problems = data_layer.validate_data(root)
+            self.assertIn("empty_parser_commit", problems)
+            self.assertIn("empty_wire_sha256:r122RG00000001", problems)
+            self.assertIn("empty_fetched_at:r122RG00000001", problems)
+
     def test_count_drop_guard_refuses_over_ten_percent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self.populated(Path(tmp) / "data")
@@ -207,6 +243,40 @@ class ReparseTest(unittest.TestCase):
             self.assertEqual(report["summary"]["changed"], 0)
             self.assertEqual(report["summary"]["errors"], 0)
             self.assertFalse(report["applied"])
+
+    def test_reparse_parser_exception_is_per_law_error_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_laws(
+                root,
+                [
+                    fetch_for("r122RG00000001", make_page("A", "a。")),
+                    fetch_for("r122RG00000002", make_page("B", "b。")),
+                ],
+                parser_commit="p1",
+            )
+            original = data_layer.parse_honbun
+
+            def flaky(html, **kwargs):
+                if kwargs.get("law_id") == "r122RG00000001":
+                    raise RuntimeError("boom-parse")
+                return original(html, **kwargs)
+
+            with unittest.mock.patch.object(data_layer, "parse_honbun", flaky):
+                report = data_layer.reparse_data(root)
+                self.assertEqual(report["summary"]["total"], 2)
+                self.assertEqual(report["summary"]["errors"], 1)
+                self.assertEqual(report["summary"]["unchanged"], 1)
+                self.assertIn("parse_error", report["laws"]["r122RG00000001"]["error"])
+                self.assertIn("boom-parse", report["laws"]["r122RG00000001"]["error"])
+                self.assertFalse(report["laws"]["r122RG00000002"]["changed"])
+
+                applied = data_layer.reparse_data(root, parser_commit="p2", apply=True)
+                self.assertTrue(applied["refused"])
+                self.assertFalse(applied["applied"])
+                self.assertEqual(applied["refuse_reason"], "reparse_errors")
+
+            self.assertEqual(data_layer.load_manifest(root)["parser_commit"], "p1")
 
     def test_reparse_apply_restores_tampered_json_and_updates_parser_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

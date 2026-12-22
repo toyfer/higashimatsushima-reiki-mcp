@@ -2188,6 +2188,9 @@ const legacyWorker = {
         return handleMcp(request, env || {});
       }
       if (url.pathname === "/") {
+        if (request.method === "GET" && (request.headers.get("accept") || "").indexOf("text/event-stream") !== -1) {
+          return new Response(null, { status: 405, headers: { Allow: "POST, OPTIONS" } });
+        }
         return jsonResponse({
           server: SERVER_NAME,
           version: SERVER_VERSION,
@@ -2233,8 +2236,11 @@ export function consentGrantedScopes(requested) {
 }
 
 // SPEC §3.1 (handler half): scopes the provider validated for this token.
-// The library exposes them as `ctx.auth.scope` (from its token record); the
-// props issued at consent also carry `scope`, so accept either carrier.
+// The library exposes them as `ctx.auth.scope` (from its token record), so
+// that carrier is authoritative when present (even when empty): a token
+// downscoped at refresh must not regain `mcp` from stale grant props. The
+// props issued at consent also carry `scope`; use them only as a fallback
+// when there is no `ctx.auth` (older carriers / props-stubbed tests).
 export function grantedScopes(ctx) {
   const out = [];
   function add(v) {
@@ -2244,9 +2250,9 @@ export function grantedScopes(ctx) {
     }
   }
   if (!ctx || typeof ctx !== "object") return out;
-  if (ctx.auth) {
+  if (ctx.auth && typeof ctx.auth === "object") {
     add(ctx.auth.scope);
-    add(ctx.auth.scopes);
+    return out;
   }
   if (ctx.props) {
     add(ctx.props.scope);
