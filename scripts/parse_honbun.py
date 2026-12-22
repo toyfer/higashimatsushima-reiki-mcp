@@ -15,39 +15,65 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reiki_common import clean_text
 
 PRIMARY_RE = re.compile(r'<div id="primary".*?<!-- /本文 -->', re.S)
-# Body-layer storage (DESIGN amendment A1 revising D1): only the primary
-# region and the secondary region of a fetched page are stored in-repo,
-# each verbatim and concatenated in document order -- never the whole
-# page. The primary region is exactly the PRIMARY_RE span that
-# extract_structured_lines already scopes parsing to. The secondary
-# region is a div after the primary region whose id or class identifies
-# it as "secondary" (the amendment names <div class="secondary">; this
-# repo's page fixtures model the same region as <div id="secondary">,
-# so either identity marks it) AND which validates as the measured
-# secondary: its own extent (open tag to its own matching close, found
-# by a div-depth scan) must contain the title heading every law page
-# carries, <h2 class="heading-lv2A">. Non-validating candidates (e.g. a
-# navigation div that happens to carry the token) are skipped, never
-# stored, so excluded regions between a spurious candidate and the real
-# secondary (TOC etc.) cannot be pulled into the layer. Exactly one
-# validating candidate must exist: zero is ``secondary_unrecognized``
-# (or ``secondary_missing`` when no candidate div exists at all) and two
-# or more is ``secondary_ambiguous``. The region ends at the candidate
-# div's own close -- not at a tab-area landmark, which may nest inside
-# the secondary -- and unbalanced markup is ``secondary_unbalanced``.
-# Depth scan alone cannot tell a candidate's own close from a later
-# enclosing wrapper's close, so a validating extent that contains any
-# post-secondary landmark token (POST_SECONDARY_LANDMARK_TOKENS: regions
-# that in the measured anatomy only appear after the secondary) is also
-# ``secondary_unbalanced`` -- the candidate has no trustworthy own
-# close and nothing is stored. Landmark matching reuses the anchored
-# id/class matcher (_tag_marks), never raw substrings, so prose mentions
-# inside a balanced secondary cannot trip the guard.
-# Attribute matching is anchored to a real id/class attribute name, so
-# ``data-class="secondary"`` does not match. The failure-reason
+# Body-layer storage (DESIGN amendment A1 revising D1; boundary
+# corrected 2026-12-23): only the primary region and the secondary
+# head of a fetched page are stored in-repo, each verbatim and
+# concatenated in document order -- never the whole page. The primary
+# region is exactly the PRIMARY_RE span that extract_structured_lines
+# already scopes parsing to. The secondary candidate is a div after
+# the primary region whose id or class identifies it as "secondary"
+# (the amendment names <div class="secondary">; this repo's page
+# fixtures model the same region as <div id="secondary">, so either
+# identity marks it) AND which validates as the measured secondary:
+# its own extent (open tag to its own matching close, found by a
+# div-depth scan) must contain the title heading every law page
+# carries, <h2 class="heading-lv2A">. Non-validating candidates (e.g.
+# a navigation div that happens to carry the token) are skipped,
+# never stored, so excluded regions between a spurious candidate and
+# the real secondary (TOC etc.) cannot be pulled into the layer.
+# Exactly one validating candidate must exist: zero is
+# ``secondary_unrecognized`` (or ``secondary_missing`` when no
+# candidate div exists at all) and two or more is
+# ``secondary_ambiguous``.
+#
+# Measured anatomy (2026-12-23 correction): the original region map
+# modelled the secondary as a small sibling title block ending
+# before tab-area, with the landmark regions after it. Live pages
+# show the real secondary is a CONTAINER, not a small title block:
+# inside it, in order, the <h2 class="heading-lv2A"> title, the
+# datenumber-area, a tab navigation list, <!-- /タブ -->,
+# <div class="tab-area">, then the tab panels carrying the landmark
+# tokens (joubun-toc TOC, main_rules duplicate body rendering,
+# shoshi-inf 書誌情報); the secondary's own div-depth close comes
+# only after all of them. A validating extent therefore always
+# contains landmarks, so the old guard that rejected any extent
+# containing a landmark rejected every real page.
+#
+# Corrected rule (head slice): the stored secondary slice is
+# [candidate.start, boundary), where boundary is the earliest start,
+# after the candidate's open and before its own close, of any
+# post-secondary landmark token (POST_SECONDARY_LANDMARK_TOKENS) or
+# of a tab-area marked div, whichever comes first. The h2 must lie
+# inside the slice, and when a datenumber-area exists inside the
+# candidate extent its end must be <= boundary -- a boundary cutting
+# before the datenumber is the named failure
+# ``secondary_boundary_before_datenumber``, never a silently
+# truncated layer. When no boundary occurs before the candidate's
+# own close (the small-secondary shape the original fixtures model),
+# the slice is the whole candidate extent, exactly as before. When
+# the candidate has no own close at all (the div-depth scan never
+# balances), ``secondary_unbalanced`` stands as before. By
+# construction the slice contains no landmark token; the tab panels
+# (TOC, duplicate main_rules, shoshi-inf) stay excluded, and
+# classification/history stay fetch-recorded from the full page.
+# Landmark/boundary matching reuses the anchored id/class matcher
+# (_tag_marks), never raw substrings, so prose mentions and
+# *-nav/*-span ids (joubun-toc-nav etc.) cannot trip it.
+# Attribute matching is anchored to a real id/class attribute name,
+# so ``data-class="secondary"`` does not match. The failure-reason
 # vocabulary is BODY_LAYER_EXTRACTION_REASONS below; extraction is
-# fail-closed: exact primary+secondary, or a named failure, nothing in
-# between.
+# fail-closed: exact primary+secondary head, or a named failure,
+# nothing in between.
 _SECONDARY_DIV_RE = re.compile(r"<div\b[^>]*>", re.I)
 _DIV_TAG_RE = re.compile(r"<div\b[^>]*>|</div\s*>", re.I)
 _H2_TAG_RE = re.compile(r"<h2\b[^>]*>", re.I)
@@ -61,17 +87,19 @@ BODY_LAYER_EXTRACTION_REASONS = (
     "secondary_unrecognized",
     "secondary_ambiguous",
     "secondary_unbalanced",
+    "secondary_boundary_before_datenumber",
 )
 
-# Regions that, in the measured anatomy (DESIGN-d1-amendment.md), only
-# ever appear after the secondary region: the 書誌情報 block
-# (shoshi-inf), the TOC rendering's joubun-toc container, and the
-# duplicate main_rules rendering. A validating candidate whose computed
-# extent contains any of these as an id/class attribute token has
-# swallowed later regions (its own close is missing and the depth scan
-# balanced at a later enclosing wrapper), so extraction fails closed
-# as secondary_unbalanced. tab-area is deliberately not a landmark: it
-# may legitimately nest inside a balanced secondary (H1).
+# Landmark tokens carried by the tab panels inside the real secondary
+# container (measured 2026-12-23): the 書誌情報 block (shoshi-inf),
+# the TOC rendering's joubun-toc container, and the duplicate
+# main_rules rendering. They no longer prove a swallowed extent --
+# in the real container they live inside the secondary, after the
+# tab-area div -- so the earliest landmark (or tab-area div) inside
+# a validating extent is now the head-slice boundary that excludes
+# them by construction. tab-area itself is a boundary marker here
+# (a tab-area div before the datenumber-area is a named failure,
+# see the region-map comment above), not a landmark token.
 POST_SECONDARY_LANDMARK_TOKENS = (
     "shoshi-inf",
     "joubun-toc",
@@ -136,13 +164,52 @@ def _contains_post_secondary_landmark(region: str) -> bool:
     )
 
 
+_DIV_OPEN_TAG_RE = re.compile(r"<div\b", re.I)
+
+
+def _first_head_boundary(html: str, start: int, end: int) -> int | None:
+    """Earliest head-slice boundary in ``html[start:end]``, or None.
+
+    The boundary is the earliest start, after the candidate's own
+    open tag, of any tag carrying a POST_SECONDARY_LANDMARK_TOKENS
+    token or of a div carrying the ``tab-area`` token (both via the
+    anchored ``_tag_marks`` matcher). ``None`` when neither occurs
+    before ``end`` (the candidate's own div-depth close).
+    """
+    for tag in _ANY_TAG_RE.finditer(html, start, end):
+        if tag.start() == start:
+            # The candidate's own open tag: the boundary search is
+            # after the candidate's open by definition.
+            continue
+        text = tag.group(0)
+        if any(_tag_marks(text, token) for token in POST_SECONDARY_LANDMARK_TOKENS):
+            return tag.start()
+        if _DIV_OPEN_TAG_RE.match(text) and _tag_marks(text, "tab-area"):
+            return tag.start()
+    return None
+
+
+def _boundary_before_datenumber(html: str, start: int, end: int, boundary: int) -> bool:
+    """True when a datenumber-area in ``html[start:end]`` ends past ``boundary``.
+
+    Uses DATENUMBER_RE -- the same matcher parse_honbun applies to the
+    full page -- so every datenumber-area the parser would read (the
+    enactment line and any effective-note line) must end at or before
+    the boundary. A boundary cutting before any of them would store
+    a layer whose re-parse loses that date/number line.
+    """
+    return any(match.end() > boundary for match in DATENUMBER_RE.finditer(html, start, end))
+
+
 def extract_body_layer(html: str) -> str:
-    """Return the stored body layer: primary region + secondary region.
+    """Return the stored body layer: primary region + secondary head slice.
 
     Both regions are verbatim slices of the fetched page, concatenated in
-    document order. Raises BodyLayerExtractionError with a reason from
-    BODY_LAYER_EXTRACTION_REASONS -- there is no whole-page fallback and
-    no guessed secondary end.
+    document order. The secondary slice is the head slice described in
+    the region-map comment above (whole extent when no landmark/tab-area
+    boundary occurs inside it). Raises BodyLayerExtractionError with a
+    reason from BODY_LAYER_EXTRACTION_REASONS -- there is no whole-page
+    fallback and no guessed secondary end.
     """
     primary = PRIMARY_RE.search(html)
     if primary is None:
@@ -168,13 +235,25 @@ def extract_body_layer(html: str) -> str:
             continue
         extent = html[tag.start() : end]
         if _contains_title_heading(extent):
-            if _contains_post_secondary_landmark(extent):
-                # The depth scan balanced at a later close (e.g. an
-                # enclosing wrapper), not at this candidate's own close:
-                # the extent swallows regions that only ever appear
-                # after the secondary, so it cannot be trusted.
-                raise BodyLayerExtractionError("secondary_unbalanced")
-            validating.append((tag.start(), end))
+            boundary = _first_head_boundary(html, tag.start(), end)
+            if boundary is None:
+                # Small-secondary shape: no landmark/tab-area inside
+                # the extent, so the whole extent is the slice.
+                validating.append((tag.start(), end))
+                continue
+            if _boundary_before_datenumber(html, tag.start(), end, boundary):
+                # The cut would drop a datenumber-area line the
+                # parser reads: fail closed by name, never store a
+                # truncated head.
+                raise BodyLayerExtractionError("secondary_boundary_before_datenumber")
+            if not _contains_title_heading(html[tag.start() : boundary]):
+                # The boundary cuts before the title heading itself:
+                # this candidate's head slice does not validate.
+                continue
+            # Head slice: [candidate.start, boundary). By construction
+            # it contains no landmark token -- the boundary is the
+            # first landmark/tab-area tag inside the extent.
+            validating.append((tag.start(), boundary))
     if not validating:
         raise BodyLayerExtractionError("secondary_unrecognized")
     if len(validating) > 1:

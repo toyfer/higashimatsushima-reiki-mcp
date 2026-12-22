@@ -163,22 +163,35 @@ class StoreTest(unittest.TestCase):
                 self.assertFalse((root / "laws" / "r122RG00000001").exists())
                 self.assertFalse((root / "manifest.json").exists())
 
-    def test_unclosed_secondary_with_wrapper_close_stores_nothing(self) -> None:
-        # F1 review probe shape at the store layer: the secondary's final
-        # </div> is removed and a layout wrapper close balances the depth
-        # scan, so the extent would swallow TOC/shoshi/duplicate regions.
-        # It must fail named secondary_unbalanced and store nothing.
+    def test_unclosed_secondary_with_wrapper_close_stores_head_slice(self) -> None:
+        # F1 review probe shape at the store layer, re-judged under the
+        # corrected anatomy (2026-12-23): the secondary's final </div>
+        # is removed and a layout wrapper close balances the depth
+        # scan. By div-depth alone that is indistinguishable from the
+        # real container secondary, but the head-slice rule stores
+        # only primary + [candidate.start, first tab-area/landmark),
+        # which is exactly the correct h2+datenumber head, so the law
+        # stores and no swallowed region enters source.html. The
+        # truly-no-close shape still stores nothing (see
+        # test_extraction_failure_writes_nothing_for_the_law).
         page = make_page("A", "a。")
         page = page.replace("<body>", '<body><div id="layout-wrapper">', 1)
         page = page.replace('</p></div></div><div class="tab-area">', '</p></div><div class="tab-area">', 1)
         page = page.replace("</body></html>", "</div></body></html>", 1)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "data"
-            with self.assertRaises(data_layer.BodyLayerExtractionError) as caught:
-                data_layer.store_law(root, fetch_for("r122RG00000001", page))
-            self.assertEqual(caught.exception.reason, "secondary_unbalanced")
-            self.assertFalse((root / "laws" / "r122RG00000001").exists())
-            self.assertFalse((root / "manifest.json").exists())
+            data_layer.store_law(root, fetch_for("r122RG00000001", page), parser_commit="p1")
+            stored = (root / "laws" / "r122RG00000001" / "source.html").read_text(encoding="utf-8")
+            self.assertEqual(stored, data_layer.extract_body_layer(page))
+            for excluded in ("toc-marker", "duplicate-marker", "taikei-item", "shoshi-inf", "main_rules"):
+                self.assertNotIn(excluded, stored)
+            self.assertIn("heading-lv2A", stored)
+            self.assertIn("datenumber-area", stored)
+            # law.json still comes from the full page at store time.
+            law = json.loads((root / "laws" / "r122RG00000001" / "law.json").read_text(encoding="utf-8"))
+            self.assertEqual(law["classification"], "第1編 総規")
+            self.assertEqual(law["history"], [{"date": "令和7年4月1日", "number": "条例第1号"}])
+            self.assertEqual(data_layer.validate_data(root), [])
 
     def test_batch_probe_i_fresh_root_ok_then_bad_stays_consistent(self) -> None:
         # Review probe I shape: fresh root, [ok, bad].

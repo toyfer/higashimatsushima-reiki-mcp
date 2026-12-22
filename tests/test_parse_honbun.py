@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parse_honbun import (
     STYLE_SECTION_RE,
     BodyLayerExtractionError,
+    _contains_post_secondary_landmark,
     appendix_table_key,
     build_resource_map,
     extract_body_layer,
@@ -989,22 +990,47 @@ class BodyLayerExtractionTest(unittest.TestCase):
         self.assertEqual(caught.exception.reason, "secondary_missing")
 
     def test_succeeds_without_tab_area_landmark_after_secondary(self) -> None:
-        # The secondary region now ends at its own close, so the tab-area
-        # landmark after it is no longer required (H1).
+        # Small-secondary shape: no boundary inside the extent, so the
+        # whole extent is stored; a tab-area after it is not required.
         page = REAL_PAGE.replace('<div class="tab-area">', '<div class="not-tab-area">')
         self.assertEqual(extract_body_layer(page), REAL_PRIMARY + REAL_SECONDARY)
 
-    def test_nested_tab_area_inside_secondary_does_not_truncate_it(self) -> None:
+    def test_tab_area_before_datenumber_inside_secondary_fails_named(self) -> None:
+        # Corrected anatomy (2026-12-23): tab-area is a head-slice
+        # boundary, so a tab-area cutting before the datenumber-area
+        # must fail by name -- never store a silently truncated head
+        # (the pre-correction H1 shape stored it verbatim instead).
         nested_secondary = REAL_SECONDARY.replace(
             '<p class="datenumber-area',
             '<div class="tab-area"><p>inner-tab-marker</p></div><p class="datenumber-area',
         )
         page = REAL_PAGE.replace(REAL_SECONDARY, nested_secondary)
-        layer = extract_body_layer(page)
-        self.assertEqual(layer, REAL_PRIMARY + nested_secondary)
-        self.assertIn("inner-tab-marker", layer)
-        self.assertIn("datenumber-area", layer)
-        self.assertNotIn("toc-marker", layer)
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_boundary_before_datenumber")
+
+    def test_landmark_before_datenumber_inside_secondary_fails_named(self) -> None:
+        nested_secondary = REAL_SECONDARY.replace(
+            '<p class="datenumber-area',
+            '<div id="joubun-toc"><p>toc-panel-marker</p></div><p class="datenumber-area',
+        )
+        page = REAL_PAGE.replace(REAL_SECONDARY, nested_secondary)
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_boundary_before_datenumber")
+
+    def test_boundary_before_title_heading_without_datenumber_is_unrecognized(self) -> None:
+        # No datenumber-area anywhere in the extent: the boundary cuts
+        # before the h2, so the head slice does not validate and the
+        # candidate is skipped (secondary_unrecognized when alone).
+        headless_slice_secondary = (
+            '<div class="secondary"><div class="tab-area"><p>inner-tab-marker</p></div>'
+            '<h2 class="heading-lv2A">東松島市テスト条例</h2></div>'
+        )
+        page = REAL_PAGE.replace(REAL_SECONDARY, headless_slice_secondary)
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_unrecognized")
 
     def test_spurious_earlier_secondary_without_heading_is_skipped(self) -> None:
         page = REAL_PAGE.replace(
@@ -1062,20 +1088,29 @@ class BodyLayerExtractionTest(unittest.TestCase):
             extract_body_layer(page)
         self.assertEqual(caught.exception.reason, "secondary_unrecognized")
 
-    def test_unclosed_secondary_with_later_wrapper_close_fails_unbalanced(self) -> None:
-        # Review probe shape (F1): the secondary's final </div> is missing,
-        # so the depth scan would balance at the layout wrapper's close and
-        # swallow the TOC / shoshi / duplicate regions in between. The
-        # post-secondary landmarks inside that extent make it fail closed.
+    def test_unclosed_secondary_with_later_wrapper_close_extracts_head_slice(self) -> None:
+        # Review probe shape (F1), re-judged under the corrected
+        # anatomy: the secondary's final </div> is missing, so the
+        # depth scan balances at the layout wrapper's close. That is
+        # indistinguishable by div-depth alone from the real
+        # container secondary (whose landmarks live inside it and
+        # whose close comes after them), but the stored content is
+        # still exact: the head slice ends at the first tab-area/
+        # landmark boundary, before any swallowed region, and
+        # contains the h2 + datenumber. The truly-no-close shape
+        # (depth scan never balances) still fails secondary_unbalanced
+        # in test_unbalanced_secondary_fails_closed above.
         unclosed_secondary = REAL_SECONDARY[: -len("</div>")]
         page = (
             REAL_PAGE.replace("<body>", '<body><div id="layout-wrapper">', 1)
             .replace(REAL_SECONDARY, unclosed_secondary)
             .replace("</body></html>", "</div></body></html>")
         )
-        with self.assertRaises(BodyLayerExtractionError) as caught:
-            extract_body_layer(page)
-        self.assertEqual(caught.exception.reason, "secondary_unbalanced")
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + unclosed_secondary)
+        self.assertFalse(_contains_post_secondary_landmark(layer))
+        for marker in ("toc-marker", "taikei-item", "shoshi-inf", "main_rules", "duplicate-marker"):
+            self.assertNotIn(marker, layer)
 
     def test_landmark_strings_as_text_inside_balanced_secondary_do_not_trip_guard(self) -> None:
         # Landmark tokens as plain text content (not id/class attributes)
@@ -1087,17 +1122,98 @@ class BodyLayerExtractionTest(unittest.TestCase):
         page = REAL_PAGE.replace(REAL_SECONDARY, texty_secondary)
         self.assertEqual(extract_body_layer(page), REAL_PRIMARY + texty_secondary)
 
-    def test_balanced_secondary_followed_by_tab_area_and_shoshi_extracts_exactly(self) -> None:
-        # Legitimate shape: a balanced secondary containing a nested
-        # tab-area, followed normally by tab-area / shoshi-inf /
-        # main_rules regions outside its extent, extracts exactly
-        # primary + secondary (the landmarks after it do not trip).
+    def test_container_secondary_with_tab_area_after_datenumber_extracts_head_slice(self) -> None:
+        # Container shape (corrected anatomy): a tab-area inside the
+        # secondary AFTER the datenumber-area is the head-slice
+        # boundary; the slice keeps h2 + datenumber and excludes the
+        # tab panel, exactly as on real pages.
         nested_secondary = REAL_SECONDARY.replace(
-            '<p class="datenumber-area',
-            '<div class="tab-area"><p>inner-tab-marker</p></div><p class="datenumber-area',
+            "</p></div></div>",
+            '</p><div class="tab-area"><p>inner-tab-marker</p></div></div></div>',
         )
         page = REAL_PAGE.replace(REAL_SECONDARY, nested_secondary)
         layer = extract_body_layer(page)
-        self.assertEqual(layer, REAL_PRIMARY + nested_secondary)
-        for marker in ("toc-marker", "taikei-item", "shoshi-inf", "main_rules", "duplicate-marker"):
+        head_slice = nested_secondary.split('<div class="tab-area">', 1)[0]
+        self.assertEqual(layer, REAL_PRIMARY + head_slice)
+        self.assertIn("heading-lv2A", layer)
+        self.assertIn("datenumber-area", layer)
+        self.assertFalse(_contains_post_secondary_landmark(layer))
+        for marker in ("inner-tab-marker", "toc-marker", "taikei-item", "shoshi-inf", "main_rules", "duplicate-marker"):
             self.assertNotIn(marker, layer)
+
+
+class RealPageBodyLayerTest(unittest.TestCase):
+    """Body-layer extraction on trimmed real pages (fetched 2026-12-23).
+
+    Fixtures tests/fixtures/real_d1_<law_id>.html are trimmed from the
+    live pages r122RG00000635 / r122RG00000001 / r122RG00000100: the
+    primary body is shortened to its head lines (title/date/number)
+    plus the first article eline, the TOC panel is reduced to one
+    entry and the history table to its first row; every region
+    marker and the h2/datenumber/tab anatomy are kept verbatim
+    (see the provenance comment at the top of each fixture).
+    """
+
+    # law_id -> (title, enacted_date, ordinance_number) on the fixture.
+    EXPECTED = {
+        "r122RG00000635": ("東松島市キャラクター等の使用に関する要綱", "平成18年2月20日", "訓令甲第6号"),
+        "r122RG00000001": ("東松島市役所の位置を定める条例", "平成17年4月1日", "条例第1号"),
+        "r122RG00000100": ("東松島市学校給食センター運営規則", "平成17年4月1日", "教育委員会規則第18号"),
+    }
+
+    def _fixture_html(self, law_id: str) -> str:
+        path = Path(__file__).resolve().parent / "fixtures" / f"real_d1_{law_id}.html"
+        return path.read_text(encoding="utf-8")
+
+    def test_extraction_succeeds_on_all_real_shapes(self) -> None:
+        for law_id in self.EXPECTED:
+            with self.subTest(law_id=law_id):
+                layer = extract_body_layer(self._fixture_html(law_id))
+                self.assertIn('class="heading-lv2A"', layer)
+                self.assertIn("datenumber-area", layer)
+
+    def test_stored_layer_excludes_landmark_panel_content(self) -> None:
+        for law_id in self.EXPECTED:
+            with self.subTest(law_id=law_id):
+                html = self._fixture_html(law_id)
+                # The fixture itself carries every excluded marker.
+                for marker in ('<div id="joubun-toc"', '<div id="shoshi-inf"', 'class="cm main_rules"', "taikei-item"):
+                    self.assertIn(marker, html)
+                layer = extract_body_layer(html)
+                # Anchored-token check: the head slice (which keeps the
+                # tab-nav list verbatim, with its joubun-toc-nav /
+                # joubun-toc-span ids and selectTab onclick strings)
+                # carries no landmark *token* and none of the panel
+                # content. Bare substrings are not asserted absent:
+                # they legitimately remain inside tab-nav ids.
+                self.assertFalse(_contains_post_secondary_landmark(layer))
+                for marker in (
+                    '<div id="joubun-toc"',
+                    '<div id="shoshi-inf"',
+                    'class="cm main_rules"',
+                    "taikei-item",
+                    "tab-area",
+                ):
+                    self.assertNotIn(marker, layer)
+
+    def test_reparse_of_layer_matches_full_page_except_fetch_recorded(self) -> None:
+        for law_id, (title, enacted_date, ordinance_number) in self.EXPECTED.items():
+            with self.subTest(law_id=law_id):
+                html = self._fixture_html(law_id)
+                layer = extract_body_layer(html)
+                full = parse_honbun(html, law_id=law_id, source_url="")
+                reparsed = parse_honbun(layer, law_id=law_id, source_url="")
+                self.assertEqual(full["title"], title)
+                self.assertEqual(full["enacted_date"], enacted_date)
+                self.assertEqual(full["ordinance_number"], ordinance_number)
+                for field in ("title", "enacted_date", "ordinance_number", "effective_note", "plain_text", "text_sha256"):
+                    self.assertEqual(reparsed[field], full[field], field)
+                # classification/history are fetch-recorded (amendment
+                # A1): present on the full-page parse, absent from the
+                # stored layer, and the only differing fields.
+                self.assertNotEqual(full["classification"], "")
+                self.assertNotEqual(full["history"], [])
+                self.assertEqual(reparsed["classification"], "")
+                self.assertEqual(reparsed["history"], [])
+                differing = {key for key in full if full.get(key) != reparsed.get(key)}
+                self.assertEqual(differing, {"classification", "history"})
