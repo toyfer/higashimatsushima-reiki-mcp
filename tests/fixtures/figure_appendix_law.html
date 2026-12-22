@@ -1,0 +1,42 @@
+<!--
+  Fixture for issue #129: an appendix whose entire body is a figure_frame image.
+  Modelled on the real structure of r122RG00000769 別表第2 (保存文書背表紙(例示)),
+  verified in ~/workspace/reiki-126-129-dispatch/evidence/VERIFY.md (#129):
+    heading  <span id="e000002182">別表第2 (第20条関係)</span>
+    caption  <span id="e000002183" class="p cm">保存文書背表紙(例示)</span>
+    figure   <div id="e000002185" class="figure_frame cm"><p><img src="word/r122IG00000126.jpg" alt="画像"/></p></div>
+  Simplifications vs the real law: only 2 appendices (real law has 4, the 4th an
+  RTF form_section), article bodies shortened. 別表第1 is a real <table> so the
+  test can prove the figure is NOT attached to it and its rows stay intact.
+
+  Expected after fix (parse_honbun):
+    appendix_tables[0] starts with 別表第1(第7条関係) and carries the table text
+    appendix_tables[1] == "別表第2(第20条関係)\n保存文書背表紙(例示)"
+    resources contains exactly one figure resource:
+      {label: "別表第2(第20条関係)", kind: "appendix", table_number: 2,
+       href: "", image_url: "word/r122IG00000126.jpg"}
+    appendix_table_resource_index == [None, <index of that resource>]
+    parse_warnings contains "external_resource_only:別表第2(第20条関係)..."
+  Expected in search_index chunk_law: the 別表第2 chunk has
+    content_status == "external_resource_only" and resource.image_url set.
+  Expected in Worker get_unit(appendix_table, 2): content_status
+    "external_resource_only", resource.image_full_url resolved against
+    source_url's directory (.../reiki_honbun/word/r122IG00000126.jpg).
+-->
+<html><head><title>東松島市文書管理規則</title></head><body>
+<div id="primary" class="joubun showhistory"><div id="primaryInner"><div id="primaryInner2">
+<div><div class="eline"><div class="head"><p><span>○東松島市文書管理規則</span></p></div></div></div>
+<div><div class="eline"><div class="head"><p><span>令和7年4月1日</span></p></div></div></div>
+<div><div class="eline"><div class="head"><p><span>規則第7号</span></p></div></div></div>
+<div><div class="eline"><div class="article"><p class="title"><span>(趣旨)</span></p><p><span>第1条</span>　<span>この規則は、文書の管理に関し必要な事項を定めるものとする。</span></p></div></div></div>
+<div><div class="eline"><div class="article"><p class="title"><span>(保存文書の背表紙)</span></p><p><span>第20条</span>　<span>保存文書の背表紙は、別表第2に定める例示によるものとする。</span></p></div></div></div>
+<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表第1</span><span class="table-title cm">(第7条関係)</span></p></div></div></div>
+<div><div class="eline"><table><tr><th>区分</th><th>保存期間</th></tr><tr><td>永年保存</td><td>永年</td></tr><tr><td>長期保存</td><td>10年</td></tr></table></div></div>
+<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm" id="e000002182">別表第2</span><span class="table-title cm">(第20条関係)</span></p></div></div></div>
+<div><div class="eline"><p><span id="e000002183" class="p cm">保存文書背表紙(例示)</span></p></div></div>
+<div><div class="eline"><div id="e000002185" class="figure_frame cm"><p><img src="word/r122IG00000126.jpg" alt="画像"/></p></div></div></div>
+</div></div></div><!-- /本文 -->
+<div id="secondary"><h2 class="heading-lv2A">東松島市文書管理規則</h2>
+<p class="datenumber-area mt04">令和7年4月1日　規則第7号</p>
+<span class="taikei-item">第1編 総規/第1章 市制施行</span></div>
+</body></html>

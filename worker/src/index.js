@@ -500,6 +500,18 @@ function articleText(article) {
   return paragraphs.map((paragraph) => paragraphText(paragraph)).join(" ").replace(/\s+/g, " ").trim();
 }
 
+// Predicate spec is fixed in reiki-129-figure-resource DESIGN §2 (lead-revised).
+// Do not change one side only: the Python and JS copies must stay identical.
+function isExternalResourceOnly(text, resource, allowCaption) {
+  if (!resource) return false;
+  const lines = String(text || "")
+    .split("\n")
+    .filter((line) => line.trim());
+  if (lines.length <= 1) return true;
+  if (allowCaption && String(resource.image_url || "").trim() && lines.length - 1 === 1) return true;
+  return false;
+}
+
 function lawUnits(law) {
   const units = [];
   const bodyText = String(law.body_text || "").replace(/\s+/g, " ").trim();
@@ -535,7 +547,7 @@ function lawUnits(law) {
       heading: "",
       unitIndex: position + 1,
       text,
-      content_status: !text.includes("\n") && resource ? "external_resource_only" : "complete",
+      content_status: isExternalResourceOnly(text, resource, true) ? "external_resource_only" : "complete",
       resource,
     });
   });
@@ -550,7 +562,7 @@ function lawUnits(law) {
       heading: "",
       unitIndex: position + 1,
       text,
-      content_status: !text.includes("\n") && resource ? "external_resource_only" : "complete",
+      content_status: isExternalResourceOnly(text, resource, false) ? "external_resource_only" : "complete",
       resource,
     });
   });
@@ -1092,7 +1104,10 @@ async function callTool(env, name, args) {
             : "附則";
     const unitResource =
       kind === "appendix_table" ? appendixResource(law, n - 1) : kind === "appendix_style" ? styleResource(law, n - 1, text) : null;
-    const contentStatus = (kind === "appendix_table" || kind === "appendix_style") && unitResource && !text.includes("\n") ? "external_resource_only" : "complete";
+    const contentStatus =
+      (kind === "appendix_table" || kind === "appendix_style") && isExternalResourceOnly(text, unitResource, kind === "appendix_table")
+        ? "external_resource_only"
+        : "complete";
     // Appendix tables additionally carry the row/cell structure recovered
     // from the source HTML table (appendix_table_rows, parallel to
     // appendix_tables). text stays the flattened form for back-compat;

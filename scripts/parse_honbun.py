@@ -150,6 +150,32 @@ def appendix_table_branch(label: str) -> int | None:
     return key[1] if key else None
 
 
+# Predicate spec is fixed in reiki-129-figure-resource DESIGN §2 (lead-revised).
+# Do not change one side only: the Python and JS copies must stay identical.
+def is_external_resource_only(text: str, resource: Any, allow_caption: bool = False) -> bool:
+    """Unified external_resource_only predicate (DESIGN §2, lead-revised).
+
+    Split the non-empty lines of ``text`` into the heading (first line) and
+    the remaining lines: no resource -> False; no remaining line -> True;
+    caption allowance enabled, an image resource (``image_url`` non-empty)
+    assigned, and exactly one remaining (caption) line -> True; else False.
+    様式 (allow_caption=False) keeps the legacy heading-only behaviour.
+    """
+    if not resource:
+        return False
+    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    if len(lines) <= 1:
+        return True
+    if (
+        allow_caption
+        and isinstance(resource, dict)
+        and str(resource.get("image_url") or "").strip()
+        and len(lines) - 1 == 1
+    ):
+        return True
+    return False
+
+
 def clean_title(value: str) -> str:
     value = re.sub(r"<[^>]+>", "", value)
     value = value.replace("\xa0", " ").replace("\u3000", " ")
@@ -172,6 +198,10 @@ class ExtractedLine:
     # this line was flushed inside of, or None outside any table. Lets the
     # caller attach recovered table rows to the block the lines belong to.
     table_index: int | None = None
+    # src of a figure_frame <img> contained in this line's block (issue #129),
+    # or "" when the block has no figure image. An image-only block flushes
+    # as a marker line (text=""), which is how an empty src stays visible.
+    image_src: str = ""
 
 
 class _StructuredLineExtractor(HTMLParser):
@@ -193,6 +223,9 @@ class _StructuredLineExtractor(HTMLParser):
         self._cur_table_index: int | None = None
         self._cur_row: list[str] | None = None
         self._cur_cell: list[str] | None = None
+        # src values of figure_frame <img> tags seen since the last flush;
+        # each rides along on the line flushed for its containing block.
+        self._pending_image_srcs: list[str] = []
 
     def _close_cell(self) -> None:
         if self._cur_cell is None:
@@ -231,26 +264,44 @@ class _StructuredLineExtractor(HTMLParser):
         return in_table, in_article, in_table_section, in_form_section, in_s_head
 
     def _flush(self) -> None:
-        if not self._buf:
+        pending_images = self._pending_image_srcs
+        self._pending_image_srcs = []
+        if not self._buf and not pending_images:
             return
         text = clean_text("".join(self._buf))
         self._buf.clear()
-        if not text:
+        if not text and not pending_images:
             return
         in_table, in_article, in_table_section, in_form_section, in_s_head = self._current_flags()
-        self.lines.append(
-            ExtractedLine(
-                text=text,
-                in_table=in_table,
-                in_article=in_article,
-                in_table_section=in_table_section,
-                in_form_section=in_form_section,
-                in_s_head=in_s_head,
-                table_index=self._cur_table_index if in_table else None,
+        table_index = self._cur_table_index if in_table else None
+
+        def emit(line_text: str, image_src: str = "") -> None:
+            self.lines.append(
+                ExtractedLine(
+                    text=line_text,
+                    in_table=in_table,
+                    in_article=in_article,
+                    in_table_section=in_table_section,
+                    in_form_section=in_form_section,
+                    in_s_head=in_s_head,
+                    table_index=table_index,
+                    image_src=image_src,
+                )
             )
-        )
-        if self._cur_cell is not None:
-            self._cur_cell.append(text)
+
+        if text:
+            first_image = pending_images.pop(0) if pending_images else ""
+            emit(text, first_image)
+            if self._cur_cell is not None:
+                self._cur_cell.append(text)
+            # Extra images in the same block become their own marker lines.
+            for image_src in pending_images:
+                emit("", image_src)
+        else:
+            # Image-only block: marker line(s) so the caller can attach the
+            # figure to its block (and surface an empty/unresolved src).
+            for image_src in pending_images:
+                emit("", image_src)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -267,6 +318,16 @@ class _StructuredLineExtractor(HTMLParser):
         self.seen_classes.update(classes)
         if t not in _VOID_TAGS:
             self._stack.append((t, classes))
+        # Figure images (issue #129): only an <img> with a figure_frame
+        # ancestor is recorded, to ride along on its block's line. xref_frame
+        # images stay with parse_resources' regex path (no double intake).
+        if t == "img" and any("figure_frame" in ancestor_classes for _tag, ancestor_classes in self._stack):
+            src = ""
+            for k, v in attrs:
+                if k.lower() == "src":
+                    src = v or ""
+                    break
+            self._pending_image_srcs.append(src.strip())
         # Table structure recovery. Only the outermost table is structured;
         # a nested table's text still flows into the enclosing cell's lines.
         if t == "table":
@@ -497,7 +558,9 @@ def parse_history(html: str) -> list[dict[str, str]]:
 
 def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = "") -> dict[str, Any]:
     line_items, _scope, seen_classes, tables = extract_structured_lines(html)
-    lines = [item.text for item in line_items]
+    # Figure marker lines (text="") carry no text; keep them out of the
+    # plain-text stream so text/sha stay as they were before issue #129.
+    lines = [item.text for item in line_items if item.text.strip()]
     has_article_markup = "article" in seen_classes
     has_table_section_markup = "table_section" in seen_classes
     has_s_head_markup = "s-head" in seen_classes
@@ -546,6 +609,10 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
     appendix_table_rows: list[list[list[str]] | None] = []
     last_attached_table: int | None = None
     appendix_styles: list[str] = []
+    # (appendix index, image src) for figure_frame images seen while an
+    # appendix table is open (issue #129); turned into resources after the
+    # loop, on a separate path from parse_resources (see below).
+    pending_figures: list[tuple[int, str]] = []
     # A chapter and a section are tracked separately: entering a section used
     # to overwrite the chapter, so articles under any section lost theirs (#81).
     current_chapter: dict[str, str] | None = None
@@ -595,6 +662,21 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
         deferred_heading = ""
 
     for item in line_items:
+        # Figure marker (issue #129): the extractor emits text="" lines only
+        # for image-only blocks, so an empty text is itself the marker (this
+        # is also how an empty src stays detectable). Only while an appendix
+        # table is open does the image become a candidate for that table;
+        # in every other mode it is discarded, so an article-body figure can
+        # never attach to an appendix.
+        is_figure_marker = not item.text.strip()
+        if (is_figure_marker or item.image_src) and mode == "appendix" and appendix_tables:
+            figure_src = item.image_src.strip()
+            if not figure_src or not figure_src.startswith("word/"):
+                structure_warnings.append(f"figure_image_unresolved:{figure_src or '(empty)'}")
+            else:
+                pending_figures.append((len(appendix_tables) - 1, figure_src))
+        if is_figure_marker:
+            continue
         line = item.text.strip()
         if not line:
             continue
@@ -808,6 +890,33 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
 
     flush_article()
 
+    # Figure resources (issue #129) are built only now that each appendix's
+    # heading is final, and appended at the end of `resources`: the
+    # parse_resources xref/form order and seq assignment must not see them.
+    # One appendix takes one figure resource (first wins); the rest are
+    # surfaced as warnings instead of being dropped silently.
+    seen_figure_tables: set[int] = set()
+    next_seq = max((int(resource.get("seq") or 0) for resource in resources if isinstance(resource, dict)), default=0)
+    for table_position, figure_src in pending_figures:
+        if table_position in seen_figure_tables:
+            structure_warnings.append(f"figure_image_unattached:{figure_src}")
+            continue
+        seen_figure_tables.add(table_position)
+        label = appendix_tables[table_position].split("\n", 1)[0].strip()
+        next_seq += 1
+        resources.append(
+            {
+                "label": label,
+                "kind": "appendix",
+                "table_number": appendix_table_number(label),
+                "table_branch": appendix_table_branch(label),
+                "seq": next_seq,
+                "href": "",
+                "image_url": figure_src,
+                "source_url": source_url,
+            }
+        )
+
     body_text = "\n".join(preamble)
     plain_text = "\n".join(lines)
     parse_warnings: list[str] = list(structure_warnings)
@@ -834,8 +943,16 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
     # only resources are 様式 must not flag a one-line table heading that has no
     # file of its own (issue #61 review).
     for table, resource_index in zip(appendix_tables, build_resource_map(appendix_tables, resources)):
-        if resource_index is not None and "\n" not in table.strip():
+        resource = resources[resource_index] if resource_index is not None else None
+        if is_external_resource_only(table, resource, True):
             parse_warnings.append(f"external_resource_only:{table[:30]}")
+        elif isinstance(resource, dict) and str(resource.get("image_url") or "").strip():
+            # An image-assigned appendix with 2+ lines after the heading
+            # stays complete, but whether those lines are mere captions
+            # cannot be verified from the text alone (issue #129).
+            nonempty_lines = [line for line in table.splitlines() if line.strip()]
+            if len(nonempty_lines) >= 3:
+                parse_warnings.append(f"figure_caption_lines_unverified:{nonempty_lines[0].strip()[:30]}")
     history = parse_history(html)
     if not history and history_scope(html) is not None:
         parse_warnings.append("history_table_empty_or_unrecognized")

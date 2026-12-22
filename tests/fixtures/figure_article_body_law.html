@@ -1,0 +1,30 @@
+<!--
+  Negative fixture for issue #129: a figure_frame inside an ARTICLE body must
+  never be attached to an appendix table.
+
+  Structure: 第2条's body contains a figure_frame image between two paragraphs;
+  the law also has one ordinary appendix (別表第1, a real <table>).
+
+  Expected after fix (parse_honbun):
+    resources == [] (the article-body figure produces no resource at all)
+    appendix_table_resource_index == [None]
+    parse_warnings contains no external_resource_only entry and no
+      figure-related warning for word/r122IG00000999.jpg
+    第2条's text is unchanged apart from the (already ignored) image itself
+-->
+<html><head><title>東松島市テスト条例</title></head><body>
+<div id="primary" class="joubun showhistory"><div id="primaryInner"><div id="primaryInner2">
+<div><div class="eline"><div class="head"><p><span>○東松島市テスト条例</span></p></div></div></div>
+<div><div class="eline"><div class="head"><p><span>令和7年4月1日</span></p></div></div></div>
+<div><div class="eline"><div class="head"><p><span>条例第9号</span></p></div></div></div>
+<div><div class="eline"><div class="article"><p class="title"><span>(趣旨)</span></p><p><span>第1条</span>　<span>この条例は、テストに関する事項を定める。</span></p></div></div></div>
+<div><div class="eline"><div class="article"><p class="title"><span>(区域の図示)</span></p><p><span>第2条</span>　<span>対象区域は、次の図のとおりとする。</span></p></div></div></div>
+<div><div class="eline"><div id="e000000501" class="figure_frame cm"><p><img src="word/r122IG00000999.jpg" alt="画像"/></p></div></div></div>
+<div><div class="eline"><div class="clause"><p><span>2</span>　<span>前項の図は、市役所に備え置く。</span></p></div></div></div>
+<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表第1</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>
+<div><div class="eline"><table><tr><th>名称</th><th>区域</th></tr><tr><td>甲区域</td><td>市内全域</td></tr></table></div></div>
+</div></div></div><!-- /本文 -->
+<div id="secondary"><h2 class="heading-lv2A">東松島市テスト条例</h2>
+<p class="datenumber-area mt04">令和7年4月1日　条例第9号</p>
+<span class="taikei-item">第1編 総規/第1章 市制施行</span></div>
+</body></html>

@@ -4,10 +4,16 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Predicate spec is fixed in reiki-129-figure-resource DESIGN §2 (lead-revised).
+# Do not change one side only: the Python and JS copies must stay identical.
+from parse_honbun import is_external_resource_only
 
 CHUNK_SHARD_SIZE = 500
 LENGTH_NORM_ALPHA = 0.25
@@ -228,7 +234,7 @@ def chunk_law(law: dict[str, Any]) -> list[dict[str, Any]]:
         # Appendix tables that only have a downloadable RTF/PNG are not
         # complete text: flag the chunk itself so the Worker can surface
         # content_status=external_resource_only per result (issue #65).
-        external_only = resource is not None and "\n" not in raw_body.strip()
+        external_only = is_external_resource_only(raw_body, resource, True)
         content_status = "external_resource_only" if external_only else "complete"
         attached_resource = resource if external_only else None
         collapsed_lines = [_collapse(line) for line in lines if _collapse(line)]
