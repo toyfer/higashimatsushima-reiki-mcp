@@ -89,8 +89,10 @@ FETCH_RECORDED_FIELDS = ("classification", "history")
 # and a recorded warning is never silently dropped.
 APPARATUS_DEPENDENT_WARNINGS = ("history_table_empty_or_unrecognized",)
 # Attribution keys every manifest must carry (validation, amendment A1):
-# the DATASET_ATTRIBUTION notes; content_current_date is optional and
-# string-typed when present.
+# the DATASET_ATTRIBUTION fields, each a non-empty string.
+# content_current_date is required (present and string-typed) whenever
+# generated_from.content_current_date is non-empty, and optional (but
+# string-typed when present) when the header date is unknown.
 ATTRIBUTION_REQUIRED_FIELDS = tuple(DATASET_ATTRIBUTION)
 COVERAGE_DROP_LIMIT = 0.10
 
@@ -505,17 +507,28 @@ def validate_data(
     elif not isinstance(attribution, dict):
         problems.append("bad_attribution_type")
     else:
-        # Every attribution key is required and string-typed (L1);
-        # content_current_date is optional, string-typed when present.
+        # Every DATASET_ATTRIBUTION key is required, string-typed and
+        # non-empty (L1/F2): source_name/source_url were already checked
+        # for emptiness; the three note fields are now checked the same.
+        # content_current_date is required (present and string-typed)
+        # whenever generated_from.content_current_date is non-empty, and
+        # stays optional (string-typed when present) when it is unknown.
         # Additional keys inside the block are tolerated (additive).
         for key in ATTRIBUTION_REQUIRED_FIELDS:
             if key not in attribution:
                 problems.append(f"missing_attribution_field:{key}")
             elif not isinstance(attribution[key], str):
                 problems.append(f"bad_attribution_field_type:{key}")
-            elif key in ("source_name", "source_url") and not attribution[key].strip():
+            elif not attribution[key].strip():
                 problems.append(f"bad_attribution_{key}")
-        if "content_current_date" in attribution and not isinstance(attribution["content_current_date"], str):
+        header_generated_from = manifest.get("generated_from")
+        header_current_date = ""
+        if isinstance(header_generated_from, dict):
+            header_current_date = str(header_generated_from.get("content_current_date") or "")
+        if "content_current_date" not in attribution:
+            if header_current_date:
+                problems.append("missing_attribution_field:content_current_date")
+        elif not isinstance(attribution["content_current_date"], str):
             problems.append("bad_attribution_field_type:content_current_date")
     entries: dict[str, Any] = manifest.get("laws") or {}
     if not isinstance(entries, dict):

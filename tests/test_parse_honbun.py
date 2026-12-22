@@ -1061,3 +1061,43 @@ class BodyLayerExtractionTest(unittest.TestCase):
         with self.assertRaises(BodyLayerExtractionError) as caught:
             extract_body_layer(page)
         self.assertEqual(caught.exception.reason, "secondary_unrecognized")
+
+    def test_unclosed_secondary_with_later_wrapper_close_fails_unbalanced(self) -> None:
+        # Review probe shape (F1): the secondary's final </div> is missing,
+        # so the depth scan would balance at the layout wrapper's close and
+        # swallow the TOC / shoshi / duplicate regions in between. The
+        # post-secondary landmarks inside that extent make it fail closed.
+        unclosed_secondary = REAL_SECONDARY[: -len("</div>")]
+        page = (
+            REAL_PAGE.replace("<body>", '<body><div id="layout-wrapper">', 1)
+            .replace(REAL_SECONDARY, unclosed_secondary)
+            .replace("</body></html>", "</div></body></html>")
+        )
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_unbalanced")
+
+    def test_landmark_strings_as_text_inside_balanced_secondary_do_not_trip_guard(self) -> None:
+        # Landmark tokens as plain text content (not id/class attributes)
+        # inside a balanced secondary must not trip the guard.
+        texty_secondary = REAL_SECONDARY.replace(
+            "</div></div>",
+            "<p>言及 shoshi-inf joubun-toc main_rules は本文中の文字列</p></div></div>",
+        )
+        page = REAL_PAGE.replace(REAL_SECONDARY, texty_secondary)
+        self.assertEqual(extract_body_layer(page), REAL_PRIMARY + texty_secondary)
+
+    def test_balanced_secondary_followed_by_tab_area_and_shoshi_extracts_exactly(self) -> None:
+        # Legitimate shape: a balanced secondary containing a nested
+        # tab-area, followed normally by tab-area / shoshi-inf /
+        # main_rules regions outside its extent, extracts exactly
+        # primary + secondary (the landmarks after it do not trip).
+        nested_secondary = REAL_SECONDARY.replace(
+            '<p class="datenumber-area',
+            '<div class="tab-area"><p>inner-tab-marker</p></div><p class="datenumber-area',
+        )
+        page = REAL_PAGE.replace(REAL_SECONDARY, nested_secondary)
+        layer = extract_body_layer(page)
+        self.assertEqual(layer, REAL_PRIMARY + nested_secondary)
+        for marker in ("toc-marker", "taikei-item", "shoshi-inf", "main_rules", "duplicate-marker"):
+            self.assertNotIn(marker, layer)

@@ -35,6 +35,14 @@ PRIMARY_RE = re.compile(r'<div id="primary".*?<!-- /本文 -->', re.S)
 # or more is ``secondary_ambiguous``. The region ends at the candidate
 # div's own close -- not at a tab-area landmark, which may nest inside
 # the secondary -- and unbalanced markup is ``secondary_unbalanced``.
+# Depth scan alone cannot tell a candidate's own close from a later
+# enclosing wrapper's close, so a validating extent that contains any
+# post-secondary landmark token (POST_SECONDARY_LANDMARK_TOKENS: regions
+# that in the measured anatomy only appear after the secondary) is also
+# ``secondary_unbalanced`` -- the candidate has no trustworthy own
+# close and nothing is stored. Landmark matching reuses the anchored
+# id/class matcher (_tag_marks), never raw substrings, so prose mentions
+# inside a balanced secondary cannot trip the guard.
 # Attribute matching is anchored to a real id/class attribute name, so
 # ``data-class="secondary"`` does not match. The failure-reason
 # vocabulary is BODY_LAYER_EXTRACTION_REASONS below; extraction is
@@ -54,6 +62,22 @@ BODY_LAYER_EXTRACTION_REASONS = (
     "secondary_ambiguous",
     "secondary_unbalanced",
 )
+
+# Regions that, in the measured anatomy (DESIGN-d1-amendment.md), only
+# ever appear after the secondary region: the 書誌情報 block
+# (shoshi-inf), the TOC rendering's joubun-toc container, and the
+# duplicate main_rules rendering. A validating candidate whose computed
+# extent contains any of these as an id/class attribute token has
+# swallowed later regions (its own close is missing and the depth scan
+# balanced at a later enclosing wrapper), so extraction fails closed
+# as secondary_unbalanced. tab-area is deliberately not a landmark: it
+# may legitimately nest inside a balanced secondary (H1).
+POST_SECONDARY_LANDMARK_TOKENS = (
+    "shoshi-inf",
+    "joubun-toc",
+    "main_rules",
+)
+_ANY_TAG_RE = re.compile(r"<[^>]+>")
 
 
 class BodyLayerExtractionError(ValueError):
@@ -98,6 +122,20 @@ def _contains_title_heading(region: str) -> bool:
     return any(_tag_marks(tag.group(0), "heading-lv2A") for tag in _H2_TAG_RE.finditer(region))
 
 
+def _contains_post_secondary_landmark(region: str) -> bool:
+    """True when ``region`` carries a post-secondary landmark token.
+
+    Only id/class attribute tokens on actual tags count (via
+    ``_tag_marks``, the same matcher used for candidates and headings);
+    landmark strings appearing as text content do not match.
+    """
+    return any(
+        _tag_marks(tag.group(0), token)
+        for tag in _ANY_TAG_RE.finditer(region)
+        for token in POST_SECONDARY_LANDMARK_TOKENS
+    )
+
+
 def extract_body_layer(html: str) -> str:
     """Return the stored body layer: primary region + secondary region.
 
@@ -128,7 +166,14 @@ def extract_body_layer(html: str) -> str:
             if _contains_title_heading(html[tag.start() :]):
                 raise BodyLayerExtractionError("secondary_unbalanced")
             continue
-        if _contains_title_heading(html[tag.start() : end]):
+        extent = html[tag.start() : end]
+        if _contains_title_heading(extent):
+            if _contains_post_secondary_landmark(extent):
+                # The depth scan balanced at a later close (e.g. an
+                # enclosing wrapper), not at this candidate's own close:
+                # the extent swallows regions that only ever appear
+                # after the secondary, so it cannot be trusted.
+                raise BodyLayerExtractionError("secondary_unbalanced")
             validating.append((tag.start(), end))
     if not validating:
         raise BodyLayerExtractionError("secondary_unrecognized")

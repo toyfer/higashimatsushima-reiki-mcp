@@ -163,6 +163,23 @@ class StoreTest(unittest.TestCase):
                 self.assertFalse((root / "laws" / "r122RG00000001").exists())
                 self.assertFalse((root / "manifest.json").exists())
 
+    def test_unclosed_secondary_with_wrapper_close_stores_nothing(self) -> None:
+        # F1 review probe shape at the store layer: the secondary's final
+        # </div> is removed and a layout wrapper close balances the depth
+        # scan, so the extent would swallow TOC/shoshi/duplicate regions.
+        # It must fail named secondary_unbalanced and store nothing.
+        page = make_page("A", "a。")
+        page = page.replace("<body>", '<body><div id="layout-wrapper">', 1)
+        page = page.replace('</p></div></div><div class="tab-area">', '</p></div><div class="tab-area">', 1)
+        page = page.replace("</body></html>", "</div></body></html>", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            with self.assertRaises(data_layer.BodyLayerExtractionError) as caught:
+                data_layer.store_law(root, fetch_for("r122RG00000001", page))
+            self.assertEqual(caught.exception.reason, "secondary_unbalanced")
+            self.assertFalse((root / "laws" / "r122RG00000001").exists())
+            self.assertFalse((root / "manifest.json").exists())
+
     def test_batch_probe_i_fresh_root_ok_then_bad_stays_consistent(self) -> None:
         # Review probe I shape: fresh root, [ok, bad].
         with tempfile.TemporaryDirectory() as tmp:
@@ -406,15 +423,63 @@ class ValidateTest(unittest.TestCase):
                 manifest["attribution"][key] = 123
                 (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
                 self.assertIn(f"bad_attribution_field_type:{key}", data_layer.validate_data(root))
-        # content_current_date is optional but string-typed when present.
+        # content_current_date: optional (string-typed when present) only
+        # while the header date is unknown; required once the header date
+        # is known (F2). populated() stores without a header date, so
+        # absence is clean here and a mistyped value is still flagged.
         with tempfile.TemporaryDirectory() as tmp:
             root = self.populated(Path(tmp) / "data")
             manifest = data_layer.load_manifest(root)
             self.assertNotIn("content_current_date", manifest["attribution"])
+            self.assertEqual(manifest["generated_from"]["content_current_date"], "")
             self.assertEqual(data_layer.validate_data(root), [])
             manifest["attribution"]["content_current_date"] = 123
             (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             self.assertIn("bad_attribution_field_type:content_current_date", data_layer.validate_data(root))
+        # Same absence with a known header date is now flagged; supplying
+        # the string restores a clean validation.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.populated(Path(tmp) / "data")
+            manifest = data_layer.load_manifest(root)
+            manifest["generated_from"]["content_current_date"] = "令和8年6月26日"
+            self.assertNotIn("content_current_date", manifest["attribution"])
+            (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("missing_attribution_field:content_current_date", data_layer.validate_data(root))
+            manifest["attribution"]["content_current_date"] = "令和8年6月26日"
+            (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_empty_attribution_notes_are_flagged(self) -> None:
+        # F2: the three note fields must be non-empty strings, like
+        # source_name/source_url already were.
+        for key in ("copyright_note", "authoritative_text_note", "processing_note"):
+            with self.subTest(empty=key), tempfile.TemporaryDirectory() as tmp:
+                root = self.populated(Path(tmp) / "data")
+                manifest = data_layer.load_manifest(root)
+                manifest["attribution"][key] = ""
+                (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                self.assertIn(f"bad_attribution_{key}", data_layer.validate_data(root))
+
+    def test_deleting_content_current_date_with_known_header_date_is_flagged(self) -> None:
+        # F2: store with a known header date (attribution carries the
+        # date), then delete the attribution key only -> flagged. The
+        # same deletion with an unknown header date validates clean
+        # (covered in test_attribution_keys_required_and_string_typed).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_laws(
+                root,
+                [fetch_for("r122RG00000001", make_page("A", "a。"))],
+                parser_commit="p1",
+                content_current_date="令和8年6月26日",
+            )
+            manifest = data_layer.load_manifest(root)
+            self.assertEqual(manifest["generated_from"]["content_current_date"], "令和8年6月26日")
+            self.assertEqual(manifest["attribution"]["content_current_date"], "令和8年6月26日")
+            self.assertEqual(data_layer.validate_data(root), [])
+            del manifest["attribution"]["content_current_date"]
+            (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("missing_attribution_field:content_current_date", data_layer.validate_data(root))
 
 
 class ReparseTest(unittest.TestCase):
