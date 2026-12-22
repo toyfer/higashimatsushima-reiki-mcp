@@ -117,6 +117,62 @@ def validate_built_api(api_root: Path, index: list[dict[str, Any]], data_version
                 )
             ):
                 problems.append(f"bad_appendix_table_rows:{law_id}")
+        # appendix_table_spans must stay parallel to appendix_tables (and to
+        # appendix_table_rows where an entry is non-null): per table either
+        # null or a nested list aligned row-by-row and cell-by-cell with
+        # rows, each entry {"col" >= 0, "rowspan" >= 1, "colspan" >= 1} of
+        # ints, cols non-overlapping within a row and rowspan clamped to
+        # the table. The generator always emits the field; validation only
+        # checks it when present so older built files stay readable.
+        if "appendix_table_spans" in data:
+            spans_value = data.get("appendix_table_spans")
+            tables_for_spans = data.get("appendix_tables")
+            rows_for_spans = data.get("appendix_table_rows")
+            spans_bad = (
+                not isinstance(spans_value, list)
+                or not isinstance(tables_for_spans, list)
+                or len(spans_value) != len(tables_for_spans)
+            )
+            if not spans_bad:
+                for span_entry, row_entry in zip(spans_value, rows_for_spans if isinstance(rows_for_spans, list) else []):
+                    if span_entry is None:
+                        continue
+                    if (
+                        not isinstance(row_entry, list)
+                        or not isinstance(span_entry, list)
+                        or len(span_entry) != len(row_entry)
+                    ):
+                        spans_bad = True
+                        break
+                    for row_index, (span_row, row_values) in enumerate(zip(span_entry, row_entry)):
+                        if not isinstance(span_row, list) or not isinstance(row_values, list) or len(span_row) != len(row_values):
+                            spans_bad = True
+                            break
+                        previous_end = 0
+                        for entry in span_row:
+                            if (
+                                not isinstance(entry, dict)
+                                or set(entry.keys()) != {"col", "rowspan", "colspan"}
+                                or any(type(entry[key]) is not int for key in ("col", "rowspan", "colspan"))
+                                or entry["col"] < 0
+                                or entry["rowspan"] < 1
+                                or entry["colspan"] < 1
+                                or entry["col"] < previous_end
+                                or row_index + entry["rowspan"] > len(row_entry)
+                            ):
+                                spans_bad = True
+                                break
+                            previous_end = entry["col"] + entry["colspan"]
+                        if spans_bad:
+                            break
+                    if spans_bad:
+                        break
+                if not spans_bad and isinstance(rows_for_spans, list) and len(rows_for_spans) != len(spans_value):
+                    spans_bad = True
+                if not spans_bad and not isinstance(rows_for_spans, list) and any(entry is not None for entry in spans_value):
+                    spans_bad = True
+            if spans_bad:
+                problems.append(f"bad_appendix_table_spans:{law_id}")
         articles = data.get("articles")
         if not isinstance(articles, list):
             problems.append(f"bad_articles_type:{law_id}")
