@@ -32,6 +32,11 @@ export function logEvent(event, fields) {
 logEvent("startup", {});
 
 const POSTING_SHARD_COUNT = 16;
+// Search index format versions this Worker can interpret (DESIGN D3).
+// Distinct from manifest.data_version, which is build consistency and is
+// checked separately against each shard. Additive chunk kinds do not bump
+// the format version; breaking chunk-shape changes do.
+const SUPPORTED_SEARCH_MANIFEST_VERSIONS = new Set([1]);
 const CHUNK_SHARD_SIZE = 500;
 const MAX_RESULTS_PER_LAW = 3;
 const MAX_PAGES_FETCHES = 46;
@@ -836,8 +841,23 @@ function articleForReturn(entry, includePlainText) {
   return rest;
 }
 
+function assertSupportedSearchManifestVersion(manifest) {
+  const found = manifest ? manifest.version : undefined;
+  if (SUPPORTED_SEARCH_MANIFEST_VERSIONS.has(found)) return;
+  const foundLabel = found === undefined ? "missing" : JSON.stringify(found);
+  const supported = [...SUPPORTED_SEARCH_MANIFEST_VERSIONS].join(", ");
+  throw new ToolExecutionError(
+    `search index format version unsupported: /api/search/manifest.json reports version=${foundLabel}, supported versions=[${supported}]. Republish the search index with a supported builder (manifest version must be one of [${supported}]), then retry.`
+  );
+}
+
 async function loadSearchManifest(env) {
-  return fetchPagesJson(env, "/api/search/manifest.json", { allowNotFound: true });
+  const manifest = await fetchPagesJson(env, "/api/search/manifest.json", { allowNotFound: true });
+  // Fail fast before any shard is fetched: an unsupported format version
+  // means this Worker cannot interpret the chunk/posting shapes, so serving
+  // partial or degraded results would be a silent wrong answer (DESIGN D3).
+  if (manifest) assertSupportedSearchManifestVersion(manifest);
+  return manifest;
 }
 
 async function callTool(env, name, args) {
@@ -847,10 +867,15 @@ async function callTool(env, name, args) {
       fetchPagesJson(env, "/api/meta.json"),
       fetchPagesJson(env, "/api/health.json"),
     ]);
+    // Status is a reporting surface, not a serving one: it echoes manifest
+    // scalars and fetches no shards, so it deliberately does not go through
+    // loadSearchManifest's format-version check. Failing here would hide the
+    // published version/data_version an operator needs to republish.
     const manifest = await fetchPagesJson(env, "/api/search/manifest.json", { allowNotFound: true }).catch(() => null);
     const search = manifest
       ? {
           published: true,
+          version: manifest.version === undefined ? null : manifest.version,
           data_version: manifest.data_version,
           kind: manifest.kind,
           law_count: manifest.law_count,
