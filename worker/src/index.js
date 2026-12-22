@@ -200,9 +200,14 @@ function searchableText(value) {
 
 function searchBigrams(value) {
   const normalized = searchableText(value);
-  if (normalized.length < 2) return normalized ? [normalized] : [];
+  // Bigrams are codepoint pairs, exactly as in Python's text_bigrams()
+  // (len()/slicing there count codepoints). Slicing by UTF-16 units splits
+  // surrogate pairs: "𠮷町" would yield the lone low surrogate + "町" instead
+  // of the single gram "𠮷町" the published index stores (issue #126).
+  const chars = Array.from(normalized);
+  if (chars.length < 2) return chars.length ? [normalized] : [];
   const grams = [];
-  for (let i = 0; i < normalized.length - 1; i += 1) grams.push(normalized.slice(i, i + 2));
+  for (let i = 0; i < chars.length - 1; i += 1) grams.push(chars[i] + chars[i + 1]);
   return grams;
 }
 
@@ -241,15 +246,40 @@ function normalizeWithMap(text) {
   const original = String(text || "");
   let normalized = "";
   const map = [];
-  for (let index = 0; index < original.length; index += 1) {
-    const folded = foldedWordChar(original[index]);
-    if (!folded) continue;
-    normalized += folded;
-    // NFKC can expand one character into several (㍻ into 平成), so every output
-    // character points back at the original index it came from.
-    for (let offset = 0; offset < folded.length; offset += 1) map.push(index);
+  // Walk codepoints, not UTF-16 units: a supplementary character is one
+  // character, and folding each surrogate half separately dropped it from
+  // the normalized text entirely (issue #126). Map values stay UTF-16
+  // indices into `original`, because buildSearchWindow() slices the
+  // original string by them, and the map stays indexed by UTF-16 unit of
+  // `normalized`, because phraseMatchIn() searches it with indexOf().
+  let utf16Index = 0;
+  for (const char of original) {
+    const folded = foldedWordChar(char);
+    if (folded) {
+      normalized += folded;
+      // NFKC can expand one character into several (㍻ into 平成), so every
+      // output unit points back at the original index it came from.
+      for (let offset = 0; offset < folded.length; offset += 1) map.push(utf16Index);
+    }
+    utf16Index += char.length;
   }
   return { original, normalized, map };
+}
+
+// The original character a normalized position came from may occupy two
+// UTF-16 units (a supplementary character itself, or an NFKC expansion of
+// one), so the exclusive highlight end is that character's start plus its
+// full width. `map[end - 1] + 1` would cut a surrogate pair in half (#126).
+function mapStartOrig(haystack, normalizedStart) {
+  if (!haystack || normalizedStart < 0) return -1;
+  return haystack.map[normalizedStart] ?? -1;
+}
+
+function mapEndOrig(haystack, normalizedEnd) {
+  if (!haystack || normalizedEnd <= 0) return -1;
+  const lastStart = haystack.map[normalizedEnd - 1];
+  if (lastStart === undefined) return -1;
+  return lastStart + (haystack.original.codePointAt(lastStart) > 0xffff ? 2 : 1);
 }
 
 const DIGIT_RE = /[0-9]/;
@@ -261,10 +291,20 @@ function gluedToNumberLeft(original, startIndex) {
   let index = startIndex - 1;
   let separators = 0;
   while (index >= 0 && separators <= 1) {
-    const folded = original[index].normalize("NFKC");
+    // Step by codepoint: judging a lone surrogate half would miss a
+    // supplementary character that NFKC folds to a digit (e.g. 𝟏 -> 1),
+    // while an ordinary supplementary letter still correctly reads as
+    // "not a digit" either way (issue #126).
+    let charStart = index;
+    const unit = original.charCodeAt(index);
+    if (unit >= 0xdc00 && unit <= 0xdfff && index > 0) {
+      const high = original.charCodeAt(index - 1);
+      if (high >= 0xd800 && high <= 0xdbff) charStart = index - 1;
+    }
+    const folded = original.slice(charStart, index + 1).normalize("NFKC");
     if (folded === "," || folded === ".") {
       separators += 1;
-      index -= 1;
+      index = charStart - 1;
       continue;
     }
     return DIGIT_RE.test(folded);
@@ -276,10 +316,13 @@ function gluedToNumberRight(original, endIndex) {
   let index = endIndex;
   let separators = 0;
   while (index < original.length && separators <= 1) {
-    const folded = original[index].normalize("NFKC");
+    const codePoint = original.codePointAt(index);
+    if (codePoint === undefined) return false;
+    const char = String.fromCodePoint(codePoint);
+    const folded = char.normalize("NFKC");
     if (folded === "," || folded === ".") {
       separators += 1;
-      index += 1;
+      index += char.length;
       continue;
     }
     return DIGIT_RE.test(folded);
@@ -295,7 +338,7 @@ function numericBoundaryOk(original, startOrig, endOrig, termNormalized) {
 }
 
 function phraseMatchIn(haystack, termNormalized) {
-  if (!haystack || !termNormalized) return { found: false, start: -1, end: -1, boundaryRejected: false };
+  if (!haystack || !termNormalized) return { found: false, start: -1, end: -1, startOrig: -1, endOrig: -1, boundaryRejected: false };
   const compact = haystack.normalized;
   let from = 0;
   let boundaryRejected = false;
@@ -303,17 +346,17 @@ function phraseMatchIn(haystack, termNormalized) {
     const start = compact.indexOf(termNormalized, from);
     if (start < 0) break;
     const end = start + termNormalized.length;
-    const startOrig = haystack.map[start];
-    const endOrig = (haystack.map[end - 1] ?? startOrig) + 1;
+    const startOrig = mapStartOrig(haystack, start);
+    const endOrig = mapEndOrig(haystack, end);
     if (numericBoundaryOk(haystack.original, startOrig, endOrig, termNormalized)) {
-      return { found: true, start, end, boundaryRejected: false };
+      return { found: true, start, end, startOrig, endOrig, boundaryRejected: false };
     }
     // The characters are there but the term sits inside a larger number
     // (3,600万円 for 600万円), which matters for the exact:false counters.
     boundaryRejected = true;
     from = start + 1;
   }
-  return { found: false, start: -1, end: -1, boundaryRejected };
+  return { found: false, start: -1, end: -1, startOrig: -1, endOrig: -1, boundaryRejected };
 }
 
 function bestWindowStart(originals, size) {
@@ -1154,8 +1197,8 @@ async function callTool(env, name, args) {
       });
       const windowMatch = (entry, match) => ({
         term: match.term,
-        startOrig: entry.haystack.map[match.start] ?? -1,
-        endOrig: match.start >= 0 ? (entry.haystack.map[match.end - 1] ?? match.start) + 1 : -1,
+        startOrig: match.start >= 0 ? mapStartOrig(entry.haystack, match.start) : -1,
+        endOrig: match.start >= 0 ? mapEndOrig(entry.haystack, match.end) : -1,
         approximate: Boolean(match.approximate),
       });
       let filteredOutExact = 0;
@@ -1487,8 +1530,8 @@ async function callTool(env, name, args) {
       const headingMatch = terms.some((term) => searchableText(row.heading || "").includes(term.normalized));
       const termMatches = matched.map((entry) => ({
         term: entry.raw,
-        startOrig: entry.start >= 0 ? haystack.map[entry.start] ?? -1 : -1,
-        endOrig: entry.start >= 0 ? (haystack.map[entry.end - 1] ?? entry.start) + 1 : -1,
+        startOrig: entry.start >= 0 ? mapStartOrig(haystack, entry.start) : -1,
+        endOrig: entry.start >= 0 ? mapEndOrig(haystack, entry.end) : -1,
         approximate: Boolean(entry.approximate),
       }));
       const resultMatchType = matched.every((entry) => !entry.approximate) ? "exact" : "approximate";

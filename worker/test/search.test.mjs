@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { SAMPLE_LAW, buildSearchRoutes, callTool, mockFetch, pagesJson, pagesRouter, toolText } from "./helpers.mjs";
 
 const CORPUS_CHUNKS = [
@@ -764,6 +765,125 @@ test("law_id search reports that the global posting cap does not apply (#115)", 
     assert.ok(styleHit, JSON.stringify(payload.results));
     assert.equal(styleHit.unit_id, "r122RG00000914#appendix_style-1");
     assert.equal(styleHit.resource.href_url, "https://example.invalid/word/form914.rtf");
+  } finally {
+    restore();
+  }
+});
+
+test("supplementary-plane phrases match by bigram and exact verification with unsplit highlights (#126)", async () => {
+  const chunks = [
+    { i: 0, law_id: "r122RG00000931", title: "地名規則", label: "第1条", kind: "article", text: "対象地域は𠮷町であることを定める。" },
+    { i: 1, law_id: "r122RG00000932", title: "地名規則二", label: "第1条", kind: "article", text: "対象地域は𠮟文であることを定める。" },
+    { i: 2, law_id: "r122RG00000933", title: "地名規則三", label: "第1条", kind: "article", text: "対象地域は𠮷町" },
+  ];
+  const { impl } = pagesRouter(buildSearchRoutes(chunks));
+  const restore = mockFetch(impl);
+  try {
+    for (const [query, expectedLaws] of [
+      ["𠮷町", ["r122RG00000931", "r122RG00000933"]],
+      ["𠮟文", ["r122RG00000932"]],
+    ]) {
+      const payload = toolText(await callTool("search_laws_by_content", { query, exact: true }));
+      assert.deepEqual(payload.results.map((r) => r.law_id).sort(), [...expectedLaws].sort(), query);
+      for (const row of payload.results) {
+        assert.equal(row.match_type, "exact", query);
+        const [hl] = row.highlights;
+        assert.equal(row.snippet.slice(hl.start, hl.end), query, `${query} highlight must not split a surrogate pair`);
+        assert.equal(hl.end - hl.start, query.length, query);
+      }
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("law_id scoped supplementary phrases verify exactly, including at the end of the text (#126)", async () => {
+  const law = {
+    id: "r122RG00000934",
+    title: "地名条例",
+    data_version: "fx",
+    content_current_date: "令和8年6月26日",
+    source_url: "https://example.invalid/934.html",
+    articles: [
+      { label: "第1条", heading: "", text: "住所は𠮷町の𠮟文である。" },
+      { label: "第2条", heading: "", text: "対象は𠮷町" },
+    ],
+    appendix_tables: [],
+    supplements: [],
+  };
+  const { impl } = pagesRouter({ "/api/laws/r122RG00000934.json": law });
+  const restore = mockFetch(impl);
+  try {
+    const mid = toolText(await callTool("search_laws_by_content", { query: "𠮟文", law_id: law.id, exact: true }));
+    assert.equal(mid.count, 1);
+    assert.equal(mid.results[0].label, "第1条");
+    const [hlMid] = mid.results[0].highlights;
+    assert.equal(mid.results[0].snippet.slice(hlMid.start, hlMid.end), "𠮟文");
+
+    const tail = toolText(await callTool("search_laws_by_content", { query: "𠮷町", law_id: law.id, exact: true }));
+    assert.deepEqual(tail.results.map((r) => r.label).sort(), ["第1条", "第2条"]);
+    for (const row of tail.results) {
+      const [hl] = row.highlights;
+      assert.equal(row.snippet.slice(hl.start, hl.end), "𠮷町", row.label);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("shared unicode bigram fixture agrees with Python text_bigrams and finds every input (#126)", async () => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/unicode-bigrams.json", import.meta.url), "utf8"));
+  const localBigrams = (value) => {
+    const compact = String(value || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    const chars = Array.from(compact);
+    if (chars.length < 2) return chars.length ? [compact] : [];
+    const out = [];
+    for (let i = 0; i < chars.length - 1; i += 1) out.push(chars[i] + chars[i + 1]);
+    return out;
+  };
+  for (const { input, expected_bigrams: expected } of fixture.cases) {
+    assert.deepEqual(localBigrams(input), expected, input);
+  }
+
+  const searchableCases = fixture.cases.filter(({ input }) => Array.from(input).length >= 2);
+  const lawIdFor = (idx) => `r122RG${String(940 + idx).padStart(8, "0")}`;
+  const chunks = searchableCases.map(({ input }, idx) => ({
+    i: idx,
+    law_id: lawIdFor(idx),
+    title: "共通fixture規則",
+    label: "第9条",
+    kind: "article",
+    text: `${input}に関する規定を定める。`,
+  }));
+  const { impl } = pagesRouter(buildSearchRoutes(chunks));
+  const restore = mockFetch(impl);
+  try {
+    for (const [idx, { input }] of searchableCases.entries()) {
+      const payload = toolText(await callTool("search_laws_by_content", { query: input, exact: true }));
+      const row = payload.results.find((r) => r.law_id === lawIdFor(idx));
+      assert.ok(row, `${input}: expected a hit in ${lawIdFor(idx)}, got ${JSON.stringify(payload.results.map((r) => r.law_id))}`);
+      const hl = row.highlights.find((h) => h.term === input);
+      assert.ok(hl, `${input}: no highlight for its own term`);
+      assert.equal(row.snippet.slice(hl.start, hl.end), input, input);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("a supplementary digit neighbouring the term still counts as glued to a larger number (#126)", async () => {
+  const chunks = [
+    { i: 0, law_id: "r122RG00000942", title: "金額規則", label: "第1条", kind: "article", text: "金額は𝟏600万円とする。" },
+    { i: 1, law_id: "r122RG00000943", title: "金額規則二", label: "第1条", kind: "article", text: "金額は600万円とする。" },
+    { i: 2, law_id: "r122RG00000944", title: "金額規則三", label: "第1条", kind: "article", text: "金額は600𝟏万円とする。" },
+  ];
+  const { impl } = pagesRouter(buildSearchRoutes(chunks));
+  const restore = mockFetch(impl);
+  try {
+    const amount = toolText(await callTool("search_laws_by_content", { query: "600万円", exact: true }));
+    assert.deepEqual(amount.results.map((r) => r.law_id), ["r122RG00000943"]);
+    const bare = toolText(await callTool("search_laws_by_content", { query: "600", exact: true }));
+    assert.deepEqual(bare.results.map((r) => r.law_id), ["r122RG00000943"]);
   } finally {
     restore();
   }
