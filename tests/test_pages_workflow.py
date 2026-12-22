@@ -64,6 +64,18 @@ class WorkflowSecurityAndSafetyTest(unittest.TestCase):
         self.assertIn("status_artifact:", self.daily)
         self.assertIn("status_artifact:", self.pages)
 
+    def test_pages_from_data_deploys_via_explicit_call_not_push_paths(self) -> None:
+        # DESIGN D6: data commits deploy via explicit workflow_call with
+        # from_data=true; data/** must never become a push trigger.
+        self.assertIn("from_data:", self.pages)
+        self.assertIn("--from-data", self.pages)
+        self.assertIn("FROM_DATA", self.pages)
+        self.assertIn("scripts/data_layer.py", self.pages)
+        self.assertNotIn("'data/**'", self.pages)
+        self.assertNotIn('"data/**"', self.pages)
+        on_block = extract_top_level_block(self.pages, "on")
+        self.assertIn("workflow_call:", on_block)
+
     def test_worker_uses_lockfile_v3_and_npm_ci(self) -> None:
         lock = ROOT / "worker" / "package-lock.json"
         self.assertTrue(lock.exists())

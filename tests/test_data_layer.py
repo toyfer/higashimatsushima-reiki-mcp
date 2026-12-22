@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+import build_static_api
 import data_layer
 
 
@@ -275,6 +276,145 @@ class CliTest(unittest.TestCase):
             old_manifest.write_text((root / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
             data_layer.remove_law(root, "r122RG00000002")
             self.assertEqual(data_layer.main(["diff", "--old-manifest", str(old_manifest), "--new-manifest", str(root / "manifest.json")]), 0)
+
+
+VOLATILE_NORMALIZED = {"fetched_at_utc", "generated_at_utc", "data_version", "menu_sha256", "content_current_date", "commit_sha"}
+
+
+def normalize_for_compare(value):
+    if isinstance(value, dict):
+        return {k: normalize_for_compare(v) for k, v in value.items() if k not in VOLATILE_NORMALIZED}
+    if isinstance(value, list):
+        return [normalize_for_compare(v) for v in value]
+    return value
+
+
+def snapshot_api(site_root: Path) -> dict:
+    snapshot: dict[str, object] = {}
+    for path in sorted(site_root.rglob("*")):
+        if path.is_file():
+            rel = str(path.relative_to(site_root))
+            if path.suffix == ".json":
+                snapshot[rel] = normalize_for_compare(json.loads(path.read_text(encoding="utf-8")))
+            else:
+                snapshot[rel] = path.read_text(encoding="utf-8")
+    return snapshot
+
+
+class FromDataBuilderTest(unittest.TestCase):
+    def fixture_corpus(self, base: Path):
+        specs = [
+            ("r122RG00000001", "条例A", "本文Aである。"),
+            ("r122RG00000002", "条例B", "本文Bである。"),
+        ]
+        pages = {law_id: make_page(title, sentence) for law_id, title, sentence in specs}
+        status_laws = [
+            {"id": law_id, "url": f"https://example.invalid/reiki_honbun/{law_id}.html", "title": title}
+            for law_id, title, _sentence in specs
+        ]
+        fetches = [fetch_for(law_id, pages[law_id], title=title, fetched_at="2026-12-01T00:00:00+00:00") for law_id, title, _s in specs]
+        return pages, status_laws, fetches
+
+    def run_fetch_build(self, base: Path, pages: dict, status_laws: list) -> Path:
+        status_path = base / "status.json"
+        status_path.write_text(json.dumps({"laws": status_laws, "menu_sha256": "menuhash", "current_date": "令和8年6月26日"}, ensure_ascii=False), encoding="utf-8")
+
+        def fake_fetch(url: str, timeout: int = 30):
+            if "reiki_menu" in url or url == build_static_api.MENU_URL:
+                return "<html>内容現在 令和8年6月26日</html>", "menuhash"
+            for law_id, html in pages.items():
+                if url.endswith(f"{law_id}.html"):
+                    return html, hashlib.sha256(html.encode("utf-8")).hexdigest()
+            raise AssertionError(url)
+
+        out = base / "site-fetch"
+        argv = ["build_static_api.py", "--status", str(status_path), "--out", str(out), "--delay", "0"]
+        with unittest.mock.patch.object(build_static_api, "fetch_text", fake_fetch), unittest.mock.patch.object(sys, "argv", argv):
+            with _silent():
+                code = build_static_api.main()
+        self.assertEqual(code, 0)
+        return out
+
+    def run_from_data_build(self, base: Path, data_root: Path, out_name: str = "site-data", extra: list | None = None) -> tuple[int, Path]:
+        out = base / out_name
+        argv = ["build_static_api.py", "--from-data", "--data-root", str(data_root), "--out", str(out), "--delay", "0"] + list(extra or [])
+
+        def forbidden_fetch(url: str, timeout: int = 30):
+            raise AssertionError(f"network fetch attempted in --from-data mode: {url}")
+
+        with unittest.mock.patch.object(build_static_api, "fetch_text", forbidden_fetch), unittest.mock.patch.object(sys, "argv", argv):
+            with _silent():
+                code = build_static_api.main()
+        return code, out
+
+    def test_from_data_builds_offline_with_volatile_fields_added(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _pages, _status_laws, fetches = self.fixture_corpus(base)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1", menu_sha256="menuhash", content_current_date="令和8年6月26日")
+            code, out = self.run_from_data_build(base, data_root)
+            self.assertEqual(code, 0)
+            api = out / "api"
+            health = json.loads((api / "health.json").read_text(encoding="utf-8"))
+            self.assertTrue(health["ok"])
+            self.assertEqual((health["law_count"], health["expected_count"]), (2, 2))
+            law = json.loads((api / "laws" / "r122RG00000001.json").read_text(encoding="utf-8"))
+            self.assertEqual(law["menu_sha256"], "menuhash")
+            self.assertEqual(law["content_current_date"], "令和8年6月26日")
+            self.assertEqual(law["data_version"], health["data_version"])
+            self.assertIn("fetched_at_utc", law)
+            self.assertNotIn("plain_text", law)
+
+    def test_from_data_and_fetch_builds_are_equivalent_except_volatile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pages, status_laws, fetches = self.fixture_corpus(base)
+            fetch_out = self.run_fetch_build(base, pages, status_laws)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1", menu_sha256="menuhash", content_current_date="令和8年6月26日")
+            code, data_out = self.run_from_data_build(base, data_root)
+            self.assertEqual(code, 0)
+            self.assertEqual(snapshot_api(fetch_out), snapshot_api(data_out))
+
+    def test_from_data_refuses_inconsistent_stored_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _pages, _status_laws, fetches = self.fixture_corpus(base)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1")
+            (data_root / "laws" / "r122RG00000001" / "source.html").write_text("tampered", encoding="utf-8")
+            code, out = self.run_from_data_build(base, data_root)
+            self.assertEqual(code, 5)
+            self.assertFalse((out / "api" / "health.json").exists())
+
+    def test_from_data_only_id_keeps_full_expected_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _pages, _status_laws, fetches = self.fixture_corpus(base)
+            data_root = base / "data"
+            data_layer.store_laws(data_root, fetches, parser_commit="p1")
+            code, out = self.run_from_data_build(base, data_root, extra=["--only-id", "r122RG00000002"])
+            self.assertEqual(code, 0)
+            health = json.loads((out / "api" / "health.json").read_text(encoding="utf-8"))
+            self.assertFalse(health["ok"])
+            self.assertEqual((health["expected_count"], health["selected_count"], health["law_count"]), (2, 1, 1))
+
+
+class _silent:
+    def __enter__(self):
+        import contextlib
+        import io
+
+        self._stdout = contextlib.redirect_stdout(io.StringIO())
+        self._stderr = contextlib.redirect_stderr(io.StringIO())
+        self._stdout.__enter__()
+        self._stderr.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self._stderr.__exit__(*exc)
+        return self._stdout.__exit__(*exc)
 
 
 if __name__ == "__main__":
