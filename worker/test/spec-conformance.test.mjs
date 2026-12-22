@@ -91,6 +91,22 @@ test("SPEC §3.1 grantedScopes reads ctx.auth.scope and ctx.props.scope carriers
   assert.equal(hasMcpScope(null), false);
 });
 
+test("SPEC §3.1 grantedScopes treats ctx.auth.scope as authoritative over stale props scope (downscoped token)", () => {
+  // A token downscoped at refresh carries no `mcp` in its token record
+  // while grant props may still list it; the scopes must not be unioned.
+  const downscoped = {
+    auth: { scope: ["offline_access"] },
+    props: { userId: "toyfer", scope: ["mcp", "offline_access"] },
+  };
+  assert.deepEqual(grantedScopes(downscoped), ["offline_access"]);
+  assert.equal(hasMcpScope(downscoped), false);
+  assert.deepEqual(
+    grantedScopes({ auth: { scope: [] }, props: { scope: ["mcp"] } }),
+    []
+  );
+  assert.equal(hasMcpScope({ auth: { scope: [] }, props: { scope: ["mcp"] } }), false);
+});
+
 test("SPEC §3.1 mcpApiHandler rejects tokens without mcp (403) and serves tools/list with mcp", async () => {
   const restore = mockFetch(pagesJson({}));
   try {
@@ -107,6 +123,16 @@ test("SPEC §3.1 mcpApiHandler rejects tokens without mcp (403) and serves tools
     const noCtx = await mcpApiHandler.fetch(request("/mcp", TOOLS_LIST), {}, {});
     assert.equal(noCtx.status, 403);
 
+    // Downscoped token: auth scope lacks `mcp` but stale grant props still
+    // carry it. The token-record scope is authoritative, so this is 403.
+    const downscoped = await mcpApiHandler.fetch(request("/mcp", TOOLS_LIST), {}, {
+      auth: { scope: ["offline_access"] },
+      props: { userId: "toyfer", scope: ["mcp", "offline_access"] },
+    });
+    assert.equal(downscoped.status, 403);
+    assert.match(downscoped.headers.get("www-authenticate") || "", /insufficient_scope/);
+    assert.doesNotMatch(await downscoped.text(), /search_laws|reiki_status/);
+
     for (const ctx of [
       { auth: { scope: ["mcp"] }, props: { userId: "toyfer" } },
       { props: { userId: "toyfer", scope: ["mcp", "offline_access"] } },
@@ -121,7 +147,7 @@ test("SPEC §3.1 mcpApiHandler rejects tokens without mcp (403) and serves tools
   }
 });
 
-test("SPEC §4.1 GET / returns the exact status shape; GET /mcp with SSE Accept is 405", async () => {
+test("SPEC §4.1 GET / returns the exact status shape; GET / and GET /mcp with SSE Accept are 405", async () => {
   const root = await worker.fetch(new Request("http://localhost/"), {});
   assert.equal(root.status, 200);
   assert.deepEqual(await root.json(), {
@@ -137,6 +163,13 @@ test("SPEC §4.1 GET / returns the exact status shape; GET /mcp with SSE Accept 
     {}
   );
   assert.equal(sse.status, 405);
+
+  const rootSse = await worker.fetch(
+    new Request("http://localhost/", { headers: { Accept: "text/event-stream" } }),
+    {}
+  );
+  assert.equal(rootSse.status, 405);
+  assert.match(rootSse.headers.get("allow") || "", /POST/);
 });
 
 test("SPEC §5.2 logEvent emits {srv, event} JSON lines, drops credentials, never throws", async () => {
