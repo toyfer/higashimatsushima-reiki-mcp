@@ -143,6 +143,69 @@ class ValidateBuiltApiTest(unittest.TestCase):
             law_path.write_text(json.dumps(law, ensure_ascii=False), encoding="utf-8")
             self.assertIn("bad_appendix_table_rows:r122RG00000002", validate_built_api(api_root, index, "v1"))
 
+    def test_appendix_table_spans_must_stay_parallel_and_in_range(self) -> None:
+        import copy
+
+        def entry(col: int, rowspan: int = 1, colspan: int = 1) -> dict:
+            return {"col": col, "rowspan": rowspan, "colspan": colspan}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api_root = Path(tmp) / "api"
+            index = [write_law(api_root, "r122RG00000002", "v1")]
+            law_path = api_root / "laws" / "r122RG00000002.json"
+            base_law = json.loads(law_path.read_text(encoding="utf-8"))
+            base_law["appendix_tables"] = ["別表(第2条関係)\n号\n金額\n1\n300円"]
+            base_law["appendix_table_rows"] = [[["号", "金額"], ["300円"]]]
+            # Row 0 spans into row 1, whose only cell therefore sits at col 1.
+            base_law["appendix_table_spans"] = [[[entry(0, rowspan=2), entry(1)], [entry(1)]]]
+
+            def check(mutated: dict) -> list:
+                law_path.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+                return validate_built_api(api_root, index, "v1")
+
+            self.assertEqual(check(copy.deepcopy(base_law)), [])
+            bad_spans = "bad_appendix_table_spans:r122RG00000002"
+            cases = []
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"] = [None, None]
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"] = [[[entry(0, rowspan=2), entry(1)]]]
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"][0][0] = [entry(0, rowspan=2)]
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"][0][0][0]["col"] = -1
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"][0][0][0]["rowspan"] = 0
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"][0][0][1]["colspan"] = 0
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"][0][0][1]["col"] = "1"
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"][0][0][0]["colspan"] = 2
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"][0][0][0]["rowspan"] = 3
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_rows"] = [None]
+            cases.append(mutated)
+            mutated = copy.deepcopy(base_law)
+            del mutated["appendix_table_spans"][0][0][0]["colspan"]
+            cases.append(mutated)
+            for case in cases:
+                self.assertIn(bad_spans, check(case))
+            # A null spans entry (no effective span) stays valid.
+            mutated = copy.deepcopy(base_law)
+            mutated["appendix_table_spans"] = [None]
+            self.assertEqual(check(mutated), [])
+
     def test_missing_law_file_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             api_root = Path(tmp) / "api"

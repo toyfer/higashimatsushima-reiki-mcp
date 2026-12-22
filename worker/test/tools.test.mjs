@@ -407,6 +407,53 @@ test("get_unit returns appendix/supplement units, accepts aliases, and resolves 
   }
 });
 
+test("get_unit passes table_spans through untouched and omits the key when null (#127)", async () => {
+  const spansLaw = {
+    ...SAMPLE_LAW,
+    id: "r122RG00000014",
+    appendix_tables: ["別表(第2条関係)\n号\n金額\n1\n300円", "別表第2(第5条関係)"],
+    appendix_table_rows: [
+      [
+        ["号", "金額"],
+        ["300円"],
+      ],
+      null,
+    ],
+    appendix_table_spans: [
+      [
+        [
+          { col: 0, rowspan: 2, colspan: 1 },
+          { col: 1, rowspan: 1, colspan: 1 },
+        ],
+        [{ col: 1, rowspan: 1, colspan: 1 }],
+      ],
+      null,
+    ],
+    resources: [],
+    appendix_table_resource_index: [null, null],
+  };
+  const legacyLaw = { ...spansLaw, id: "r122RG00000015" };
+  delete legacyLaw.appendix_table_spans;
+  const { impl } = pagesRouter({
+    "/api/laws/r122RG00000014.json": spansLaw,
+    "/api/laws/r122RG00000015.json": legacyLaw,
+  });
+  const restore = mockFetch(impl);
+  try {
+    const withSpans = toolText(await callTool("get_unit", { law_id: spansLaw.id, kind: "appendix_table", n: 1 }));
+    assert.deepEqual(withSpans.table_spans, spansLaw.appendix_table_spans[0]);
+    assert.deepEqual(withSpans.rows, spansLaw.appendix_table_rows[0]);
+    const withoutSpans = toolText(await callTool("get_unit", { law_id: spansLaw.id, kind: "appendix_table", n: 2 }));
+    assert.ok(!("table_spans" in withoutSpans));
+    assert.ok(!("rows" in withoutSpans));
+    const legacy = toolText(await callTool("get_unit", { law_id: legacyLaw.id, kind: "appendix_table", n: 1 }));
+    assert.ok(!("table_spans" in legacy));
+    assert.deepEqual(legacy.rows, spansLaw.appendix_table_rows[0]);
+  } finally {
+    restore();
+  }
+});
+
 test("get_toc/get_unit expose appendix styles with resolved form resources (#115)", async () => {
   const styleLaw = {
     ...SAMPLE_LAW,

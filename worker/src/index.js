@@ -1056,6 +1056,12 @@ async function callTool(env, name, args) {
     // rows is present only when the published data carries structure.
     const tableRows =
       kind === "appendix_table" && Array.isArray(law.appendix_table_rows) ? law.appendix_table_rows[n - 1] : null;
+    // Table spans ride along untouched (appendix_table_spans, parallel to
+    // appendix_table_rows); a null entry omits the key entirely so units
+    // without spans keep the exact pre-span response shape. No grid
+    // placement is computed here: col/rowspan/colspan come from the parser.
+    const tableSpans =
+      kind === "appendix_table" && Array.isArray(law.appendix_table_spans) ? law.appendix_table_spans[n - 1] : null;
     return textResult(
       JSON.stringify(
         {
@@ -1070,6 +1076,7 @@ async function callTool(env, name, args) {
           found: true,
           text,
           ...(Array.isArray(tableRows) && tableRows.length ? { rows: tableRows } : {}),
+          ...(Array.isArray(tableSpans) ? { table_spans: tableSpans } : {}),
           content_status: contentStatus,
           resource: formatResource(unitResource, law.source_url),
           source_url: law.source_url || "",
@@ -1893,7 +1900,7 @@ const TOOLS = [
     name: "get_unit",
     annotations: READ_ONLY_ANNOTATIONS,
     description:
-      "Fetch one appendix table, supplement, or appendix style (form) of an ordinance as confirmed body text without loading the whole ordinance: kind=appendix_table (aliases beppyo, table), supplement (alias suppl), or appendix_style (aliases style, form), with a 1-based n matching get_toc counts. For kind=appendix_table, the response also carries rows (an array of rows, each an array of cell strings, recovered from the source HTML table; a cell with several paragraphs joins them with newlines, and span cells appear once in their source row) when the published data carries the table structure; text remains the flattened newline-joined form. The response carries source_url and, for a downloadable form/table, resource with both the published relative href/image_url and resolved href_url/image_full_url; content_status=external_resource_only means the body lives in that file.",
+      "Fetch one appendix table, supplement, or appendix style (form) of an ordinance as confirmed body text without loading the whole ordinance: kind=appendix_table (aliases beppyo, table), supplement (alias suppl), or appendix_style (aliases style, form), with a 1-based n matching get_toc counts. For kind=appendix_table, the response also carries rows (an array of rows, each an array of cell strings, recovered from the source HTML table; a cell with several paragraphs joins them with newlines, and span cells appear once in their source row) when the published data carries the table structure; text remains the flattened newline-joined form. When a table has spans, the response also carries table_spans, parallel to rows (the same rows and cells in the same order); each entry {col, rowspan, colspan} gives that cell's origin column in the logical grid (0-based) and its effective span. To reconstruct the grid, a slot (row, col) inside a cell's rectangle (rows row..row+rowspan-1, cols col..col+colspan-1) has that origin cell as its parent, so a later row with fewer cells inherits the origin cells above it (for example, a row whose first cells sit at col 2 and 3 belongs to the rowspan cells at col 0 and 1 of the row where they start). The response carries source_url and, for a downloadable form/table, resource with both the published relative href/image_url and resolved href_url/image_full_url; content_status=external_resource_only means the body lives in that file.",
     inputSchema: {
       type: "object",
       properties: {

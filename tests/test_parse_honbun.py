@@ -713,6 +713,209 @@ class StructureBoundaryAndTableContextTest(unittest.TestCase):
         flat = [line for row in law["appendix_table_rows"][0] for cell in row for line in cell.split("\n")]
         self.assertEqual(flat, law["appendix_tables"][0].split("\n")[1:])
 
+    @staticmethod
+    def _covered_parents(rows, spans):
+        covered = {}
+        for r, spans_row in enumerate(spans):
+            for j, entry in enumerate(spans_row):
+                for rr in range(r, r + entry["rowspan"]):
+                    for cc in range(entry["col"], entry["col"] + entry["colspan"]):
+                        covered[(rr, cc)] = rows[r][j]
+        return covered
+
+    def test_appendix_table_spans_rowspan_fixture_restores_parent_rows(self) -> None:
+        # Port of fixtures/fixture-rowspan.html (Issue #127): the 号30 cells
+        # carry rowspan=4, so the following three rows hold only their own
+        # two detail cells in rows, with spans placing them at col 2 and 3.
+        html = primary_page(
+            "東松島市手数料徴収条例",
+            '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第2条</span>　<span class="clause"><span class="p cm">手数料の額は、別表のとおりとする。</span></span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第2条関係)</span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<thead><tr class="fixed-colspec"><td style="width:6%"></td><td style="width:40%"></td><td style="width:27%"></td><td style="width:27%"></td></tr></thead>'
+            '<tr><td><p class="p">号</p></td><td><p class="p">事務</p></td><td><p class="p">区分</p></td><td><p class="p">手数料の額</p></td></tr>'
+            '<tr><td rowspan="4"><p class="p">30</p></td><td rowspan="4"><p class="p">屋外広告物法(昭和24年法律第189号)第4条の規定に基づく屋外広告物の許可</p></td><td><p class="p">簡易広告物に関する許可手数料</p></td><td><p class="p">はり紙については、50枚以下のもの240円</p></td></tr>'
+            '<tr><td><p class="p">固定広告物及び移動広告物に関する許可手数料</p></td><td><p class="p">建植看板、広告板</p></td></tr>'
+            '<tr><td><p class="p">特殊装置広告物に関する許可手数料</p></td><td><p class="p">照明広告物については</p></td></tr>'
+            '<tr><td><p class="p">その他の広告物に関する許可手数料</p></td><td><p class="p">市長が定める額</p></td></tr>'
+            '<tr><td><p class="p">31</p></td><td><p class="p">行政不服審査法に基づく審査請求</p></td><td><p class="p">審査請求に関する手数料</p></td><td><p class="p">市長が定める額</p></td></tr>'
+            '</table></div></div></div></div>',
+        )
+        law = parse_honbun(html, law_id="r122RG00000070", source_url="https://example.test/70.html")
+        # rows is byte-for-byte the pre-span loss form verified before the
+        # change (evidence/fixture-check-before.txt in the job dir).
+        self.assertEqual(
+            law["appendix_table_rows"],
+            [
+                [
+                    ["号", "事務", "区分", "手数料の額"],
+                    ["30", "屋外広告物法(昭和24年法律第189号)第4条の規定に基づく屋外広告物の許可", "簡易広告物に関する許可手数料", "はり紙については、50枚以下のもの240円"],
+                    ["固定広告物及び移動広告物に関する許可手数料", "建植看板、広告板"],
+                    ["特殊装置広告物に関する許可手数料", "照明広告物については"],
+                    ["その他の広告物に関する許可手数料", "市長が定める額"],
+                    ["31", "行政不服審査法に基づく審査請求", "審査請求に関する手数料", "市長が定める額"],
+                ]
+            ],
+        )
+        one = lambda col: {"col": col, "rowspan": 1, "colspan": 1}  # noqa: E731
+        self.assertEqual(
+            law["appendix_table_spans"],
+            [
+                [
+                    [one(0), one(1), one(2), one(3)],
+                    [
+                        {"col": 0, "rowspan": 4, "colspan": 1},
+                        {"col": 1, "rowspan": 4, "colspan": 1},
+                        one(2),
+                        one(3),
+                    ],
+                    [one(2), one(3)],
+                    [one(2), one(3)],
+                    [one(2), one(3)],
+                    [one(0), one(1), one(2), one(3)],
+                ]
+            ],
+        )
+        covered = self._covered_parents(law["appendix_table_rows"][0], law["appendix_table_spans"][0])
+        for row_index in (2, 3, 4):
+            self.assertEqual(covered[(row_index, 0)], "30")
+            self.assertEqual(
+                covered[(row_index, 1)],
+                "屋外広告物法(昭和24年法律第189号)第4条の規定に基づく屋外広告物の許可",
+            )
+        flat = [line for row in law["appendix_table_rows"][0] for cell in row for line in cell.split("\n")]
+        self.assertEqual(flat, law["appendix_tables"][0].split("\n")[1:])
+
+    def test_appendix_table_spans_colspan_fixture_aligns_amount_column(self) -> None:
+        # Port of fixtures/fixture-colspan.html (Issue #127): the heading
+        # cell spans two columns, so 金額 / 100円 / 200円 all sit at col 2.
+        html = primary_page(
+            "東松島市手数料テスト条例",
+            '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<thead><tr class="fixed-colspec"><td style="width:6%"></td><td style="width:47%"></td><td style="width:47%"></td></tr></thead>'
+            '<tr><td colspan="2"><p class="p">見出し結合</p></td><td><p class="p">金額</p></td></tr>'
+            '<tr><td rowspan="2"><p class="p">1</p></td><td><p class="p">A</p></td><td><p class="p">100円</p></td></tr>'
+            '<tr><td><p class="p">B</p></td><td><p class="p">200円</p></td></tr>'
+            '</table></div></div></div></div>',
+        )
+        law = parse_honbun(html, law_id="r122RG00000001", source_url="https://example.test/1.html")
+        self.assertEqual(
+            law["appendix_table_rows"],
+            [[["見出し結合", "金額"], ["1", "A", "100円"], ["B", "200円"]]],
+        )
+        self.assertEqual(
+            law["appendix_table_spans"],
+            [
+                [
+                    [{"col": 0, "rowspan": 1, "colspan": 2}, {"col": 2, "rowspan": 1, "colspan": 1}],
+                    [
+                        {"col": 0, "rowspan": 2, "colspan": 1},
+                        {"col": 1, "rowspan": 1, "colspan": 1},
+                        {"col": 2, "rowspan": 1, "colspan": 1},
+                    ],
+                    [{"col": 1, "rowspan": 1, "colspan": 1}, {"col": 2, "rowspan": 1, "colspan": 1}],
+                ]
+            ],
+        )
+        spans = law["appendix_table_spans"][0]
+        self.assertEqual(spans[0][0]["colspan"], 2)
+        self.assertEqual([spans[0][1]["col"], spans[1][2]["col"], spans[2][1]["col"]], [2, 2, 2])
+
+    def test_appendix_table_spans_colspec_row_does_not_shift_row_numbers(self) -> None:
+        html = primary_page(
+            "東松島市手数料テスト条例",
+            '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<thead><tr class="fixed-colspec"><td style="width:6%"></td><td style="width:94%"></td></tr></thead>'
+            '<tr><td><p class="p">号</p></td><td><p class="p">金額</p></td></tr>'
+            '<tr><td rowspan="2"><p class="p">1</p></td><td><p class="p">第一行</p></td></tr>'
+            '<tr><td><p class="p">追加行</p></td></tr>'
+            '</table></div></div></div></div>',
+        )
+        law = parse_honbun(html, law_id="r122RG00000070", source_url="https://example.test/70.html")
+        spans = law["appendix_table_spans"][0]
+        self.assertEqual(len(spans), len(law["appendix_table_rows"][0]))
+        # spans[0] is the heading row, not the dropped all-empty colspec row.
+        self.assertEqual([entry["col"] for entry in spans[0]], [0, 1])
+        self.assertEqual(spans[1][0], {"col": 0, "rowspan": 2, "colspan": 1})
+        self.assertEqual(spans[2], [{"col": 1, "rowspan": 1, "colspan": 1}])
+
+    def test_appendix_table_spans_clamp_rowspan_past_table_end(self) -> None:
+        def build(last_cell_rowspan: str, following_rows: int) -> str:
+            following = "".join(
+                f'<tr><td><p class="p">後続{i}</p></td></tr>' for i in range(following_rows)
+            )
+            return primary_page(
+                "東松島市手数料テスト条例",
+                '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+                '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+                '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+                '<tr><td><p class="p">号</p></td><td><p class="p">金額</p></td></tr>'
+                f'<tr><td rowspan="{last_cell_rowspan}"><p class="p">1</p></td><td><p class="p">A</p></td></tr>'
+                f'{following}'
+                '</table></div></div></div></div>',
+            )
+
+        law = parse_honbun(
+            build("99", 2), law_id="r122RG00000070", source_url="https://example.test/70.html"
+        )
+        spans = law["appendix_table_spans"][0]
+        # Authored 99 clamps to the 3 rows remaining from its own row.
+        self.assertEqual(spans[1][0]["rowspan"], 3)
+        self.assertLessEqual(1 + spans[1][0]["rowspan"], len(spans))
+        # A rowspan that clamps to 1 has no effective span, so the table
+        # reports null rather than a non-null all-1x1 spans block.
+        clamped_away = parse_honbun(
+            build("5", 0), law_id="r122RG00000070", source_url="https://example.test/70.html"
+        )
+        self.assertEqual(clamped_away["appendix_table_spans"], [None])
+
+    def test_appendix_table_spans_keep_fully_covered_row_with_no_source_cells(self) -> None:
+        html = primary_page(
+            "東松島市手数料テスト条例",
+            '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<tr><td><p class="p">号</p></td><td><p class="p">金額</p></td></tr>'
+            '<tr><td rowspan="3"><p class="p">1</p></td><td rowspan="3"><p class="p">共通</p></td></tr>'
+            '<tr></tr>'
+            '<tr></tr>'
+            '<tr><td><p class="p">2</p></td><td><p class="p">Y</p></td></tr>'
+            '</table></div></div></div></div>',
+        )
+        law = parse_honbun(html, law_id="r122RG00000070", source_url="https://example.test/70.html")
+        self.assertEqual(
+            law["appendix_table_rows"],
+            [[["号", "金額"], ["1", "共通"], [], [], ["2", "Y"]]],
+        )
+        spans = law["appendix_table_spans"][0]
+        self.assertEqual(spans[2], [])
+        self.assertEqual(spans[3], [])
+        self.assertEqual([entry["col"] for entry in spans[4]], [0, 1])
+        covered = self._covered_parents(law["appendix_table_rows"][0], spans)
+        self.assertEqual(covered[(2, 0)], "1")
+        self.assertEqual(covered[(3, 1)], "共通")
+        flat = [line for row in law["appendix_table_rows"][0] for cell in row for line in cell.split("\n")]
+        self.assertEqual(flat, law["appendix_tables"][0].split("\n")[1:])
+
+    def test_appendix_table_spans_none_without_effective_span(self) -> None:
+        html = primary_page(
+            "東松島市手数料テスト条例",
+            '<div><div class="eline"><div class="article"><p class="num"><span class="num cm">第1条</span>　<span class="clause"><span class="p cm">手数料を徴収する。</span></span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_section"><p class="num"><span class="num cm">別表</span><span class="table-title cm">(第1条関係)</span></p></div></div></div>\n'
+            '<div><div class="eline"><div class="table_frame"><div class="table-wrapper"><table class="b-on">'
+            '<tr><td rowspan="x" colspan="0"><p class="p">号</p></td><td><p class="p">金額</p></td></tr>'
+            '<tr><td><p class="p">1</p></td><td><p class="p">300円</p></td></tr>'
+            '</table></div></div></div></div>',
+        )
+        law = parse_honbun(html, law_id="r122RG00000070", source_url="https://example.test/70.html")
+        # Non-numeric / <1 span attributes read as 1, so nothing is effective.
+        self.assertEqual(law["appendix_table_rows"], [[["号", "金額"], ["1", "300円"]]])
+        self.assertEqual(law["appendix_table_spans"], [None])
+
     def test_fallback_regex_guards_for_plain_html_without_semantic_classes(self) -> None:
         html = primary_page(
             "簡易HTMLテスト条例",

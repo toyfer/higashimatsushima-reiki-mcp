@@ -187,29 +187,114 @@ class _StructuredLineExtractor(HTMLParser):
         # joined with "\n" so flattening the rows reproduces the line stream
         # the text path already produces for the same table. Span attributes
         # are not expanded: each source cell appears exactly once, in order.
+        # The logical-grid position of each cell is instead recorded in the
+        # parallel table_spans[i] (a nested list of {"col", "rowspan",
+        # "colspan"} entries aligned with tables[i], or None when the table
+        # has no effective span; see _finish_table_spans). Placement never
+        # overlaps within a row: a cell's colspan rectangle may still reach
+        # a column covered from above in a later row of a malformed source
+        # table, which well-formed sources are assumed not to contain.
         self.tables: list[list[list[str]]] = []
+        self.table_spans: list[list[list[dict[str, int]]] | None] = []
         self._table_depth = 0
         self._cur_table: list[list[str]] | None = None
+        self._cur_spans_table: list[list[dict[str, int]]] | None = None
         self._cur_table_index: int | None = None
         self._cur_row: list[str] | None = None
         self._cur_cell: list[str] | None = None
+        self._cur_cell_span: tuple[int, int] = (1, 1)
+        self._cur_row_spans: list[dict[str, int]] | None = None
+        self._col_ptr = 0
+        # Columns covered from above at the start of the current row:
+        # column -> remaining rows including the current one.
+        self._coverage: dict[int, int] = {}
+        self._row_coverage_at_start: dict[int, int] = {}
+        self._row_had_coverage = False
+        # Coverage registered by cells of the current row, for later rows:
+        # column -> rowspan - 1.
+        self._row_new_coverage: dict[int, int] = {}
+
+    @staticmethod
+    def _span_value(attrs: list[tuple[str, str | None]], name: str) -> int:
+        for key, value in attrs:
+            if key.lower() == name:
+                try:
+                    parsed = int(str(value).strip().translate(ZEN))
+                except (TypeError, ValueError, AttributeError):
+                    return 1
+                return parsed if parsed >= 1 else 1
+        return 1
 
     def _close_cell(self) -> None:
         if self._cur_cell is None:
             return
         if self._cur_row is not None:
             self._cur_row.append("\n".join(self._cur_cell))
+            rowspan, colspan = self._cur_cell_span
+            col = self._col_ptr
+            while col in self._row_coverage_at_start:
+                col += 1
+            self._col_ptr = col + colspan
+            if self._cur_row_spans is not None:
+                self._cur_row_spans.append({"col": col, "rowspan": rowspan, "colspan": colspan})
+            if rowspan > 1:
+                for covered in range(col, col + colspan):
+                    remaining = rowspan - 1
+                    if remaining > self._row_new_coverage.get(covered, 0):
+                        self._row_new_coverage[covered] = remaining
         self._cur_cell = None
+        self._cur_cell_span = (1, 1)
 
     def _close_row(self) -> None:
         self._close_cell()
         if self._cur_row is None:
             return
-        # The city emits an all-empty colspec row inside <thead>; it carries
-        # no text (the line path drops it too), so it is not a data row.
-        if self._cur_table is not None and any(cell.strip() for cell in self._cur_row):
-            self._cur_table.append(self._cur_row)
+        if self._cur_table is not None:
+            # The city emits an all-empty colspec row inside <thead>; it
+            # carries no text (the line path drops it too), so it is not a
+            # data row. Only drop a row that is all-empty AND has no cover
+            # from above at its start: a fully covered row (even with zero
+            # source cells) is kept as [] so later row numbers do not shift.
+            # A dropped row does not consume coverage from above, and its
+            # own registrations are discarded with it (it is not published).
+            keep = any(cell.strip() for cell in self._cur_row) or self._row_had_coverage
+            if keep:
+                self._cur_table.append(self._cur_row)
+                if self._cur_spans_table is not None:
+                    self._cur_spans_table.append(self._cur_row_spans or [])
+                next_coverage: dict[int, int] = {}
+                for covered, remaining in self._row_coverage_at_start.items():
+                    if remaining - 1 > 0:
+                        next_coverage[covered] = remaining - 1
+                for covered, remaining in self._row_new_coverage.items():
+                    if remaining > next_coverage.get(covered, 0):
+                        next_coverage[covered] = remaining
+                self._coverage = next_coverage
         self._cur_row = None
+        self._cur_row_spans = None
+        self._row_new_coverage = {}
+        self._row_coverage_at_start = {}
+        self._row_had_coverage = False
+        self._col_ptr = 0
+
+    def _finish_table_spans(self) -> None:
+        if self._cur_table_index is None or self._cur_spans_table is None or self._cur_table is None:
+            return
+        total_rows = len(self._cur_table)
+        finished: list[list[dict[str, int]]] = []
+        has_effective_span = False
+        for row_index, spans_row in enumerate(self._cur_spans_table):
+            finished_row: list[dict[str, int]] = []
+            for entry in spans_row:
+                effective_rowspan = min(entry["rowspan"], total_rows - row_index)
+                if effective_rowspan < 1:
+                    effective_rowspan = 1
+                colspan = entry["colspan"]
+                if effective_rowspan > 1 or colspan > 1:
+                    has_effective_span = True
+                finished_row.append({"col": entry["col"], "rowspan": effective_rowspan, "colspan": colspan})
+            finished.append(finished_row)
+        self.table_spans[self._cur_table_index] = finished if has_effective_span else None
 
     def _current_flags(self) -> tuple[bool, bool, bool, bool, bool]:
         in_table = False
@@ -274,16 +359,34 @@ class _StructuredLineExtractor(HTMLParser):
             if self._table_depth == 1:
                 self._cur_table = []
                 self.tables.append(self._cur_table)
+                self._cur_spans_table = []
+                self.table_spans.append(None)
                 self._cur_table_index = len(self.tables) - 1
                 self._cur_row = None
                 self._cur_cell = None
+                self._cur_cell_span = (1, 1)
+                self._cur_row_spans = None
+                self._coverage = {}
+                self._row_coverage_at_start = {}
+                self._row_had_coverage = False
+                self._row_new_coverage = {}
+                self._col_ptr = 0
         elif self._table_depth == 1 and t == "tr":
             self._close_row()
             self._cur_row = []
+            self._cur_row_spans = []
+            self._row_coverage_at_start = dict(self._coverage)
+            self._row_had_coverage = bool(self._coverage)
+            self._row_new_coverage = {}
+            self._col_ptr = 0
         elif self._table_depth == 1 and t in {"td", "th"} and self._cur_row is not None:
             self._flush()
             self._close_cell()
             self._cur_cell = []
+            self._cur_cell_span = (
+                self._span_value(attrs, "rowspan"),
+                self._span_value(attrs, "colspan"),
+            )
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -300,8 +403,12 @@ class _StructuredLineExtractor(HTMLParser):
             if self._table_depth == 1:
                 self._flush()
                 self._close_row()
+                self._finish_table_spans()
                 self._cur_table = None
+                self._cur_spans_table = None
                 self._cur_table_index = None
+                self._coverage = {}
+                self._row_new_coverage = {}
             self._table_depth -= 1
         for idx in range(len(self._stack) - 1, -1, -1):
             if self._stack[idx][0] == t:
@@ -315,7 +422,13 @@ class _StructuredLineExtractor(HTMLParser):
 
 def extract_structured_lines(
     html: str,
-) -> tuple[list[ExtractedLine], str, frozenset[str], list[list[list[str]]]]:
+) -> tuple[
+    list[ExtractedLine],
+    str,
+    frozenset[str],
+    list[list[list[str]]],
+    list[list[list[dict[str, int]]] | None],
+]:
     match = PRIMARY_RE.search(html)
     scope = match.group(0) if match else html
     cleaned = TOC_TITLE_RE.sub("", TOC_ITEM_RE.sub("", scope))
@@ -323,11 +436,14 @@ def extract_structured_lines(
     parser.feed(cleaned)
     parser.close()
     parser._flush()
-    return parser.lines, scope, frozenset(parser.seen_classes), parser.tables
+    if parser._cur_table is not None:
+        parser._close_row()
+        parser._finish_table_spans()
+    return parser.lines, scope, frozenset(parser.seen_classes), parser.tables, parser.table_spans
 
 
 def extract_lines(html: str) -> tuple[list[str], str]:
-    items, scope, _classes, _tables = extract_structured_lines(html)
+    items, scope, _classes, _tables, _table_spans = extract_structured_lines(html)
     return [item.text for item in items], scope
 
 
@@ -496,7 +612,7 @@ def parse_history(html: str) -> list[dict[str, str]]:
 
 
 def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = "") -> dict[str, Any]:
-    line_items, _scope, seen_classes, tables = extract_structured_lines(html)
+    line_items, _scope, seen_classes, tables, table_spans = extract_structured_lines(html)
     lines = [item.text for item in line_items]
     has_article_markup = "article" in seen_classes
     has_table_section_markup = "table_section" in seen_classes
@@ -544,6 +660,9 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
     # appendix_table_resource_index, so existing consumers of the string
     # list are untouched.
     appendix_table_rows: list[list[list[str]] | None] = []
+    # Parallel to appendix_table_rows: per-cell logical-grid spans, or None
+    # when the entry has no table structure or no effective span (issue #127).
+    appendix_table_spans: list[list[list[dict[str, int]]] | None] = []
     last_attached_table: int | None = None
     appendix_styles: list[str] = []
     # A chapter and a section are tracked separately: entering a section used
@@ -572,6 +691,7 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
         nonlocal last_attached_table
         appendix_tables.append(line_text)
         appendix_table_rows.append(None)
+        appendix_table_spans.append(None)
         last_attached_table = None
 
     def absorb_deferred_heading() -> None:
@@ -768,9 +888,34 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
         ):
             recovered = tables[item.table_index]
             if recovered:
+                recovered_spans = (
+                    table_spans[item.table_index] if item.table_index < len(table_spans) else None
+                )
+
+                def spans_block(
+                    block_rows: list[list[str]],
+                    block_spans: list[list[dict[str, int]]] | None,
+                ) -> list[list[dict[str, int]]]:
+                    if block_spans is not None:
+                        return [[dict(entry) for entry in row] for row in block_spans]
+                    # A table with no effective span has only 1x1 cells in
+                    # sequential columns, so its block reconstructs exactly.
+                    return [
+                        [{"col": col, "rowspan": 1, "colspan": 1} for col in range(len(row))]
+                        for row in block_rows
+                    ]
+
                 if appendix_table_rows[-1] is None:
                     appendix_table_rows[-1] = [list(row) for row in recovered]
+                    if recovered_spans is not None:
+                        appendix_table_spans[-1] = spans_block(recovered, recovered_spans)
                 else:
+                    if appendix_table_spans[-1] is None and recovered_spans is not None:
+                        appendix_table_spans[-1] = spans_block(appendix_table_rows[-1], None)
+                    if appendix_table_spans[-1] is not None:
+                        appendix_table_spans[-1] = appendix_table_spans[-1] + spans_block(
+                            recovered, recovered_spans
+                        )
                     appendix_table_rows[-1].extend(list(row) for row in recovered)
             last_attached_table = item.table_index
 
@@ -855,6 +1000,7 @@ def parse_honbun(html: str, *, law_id: str, source_url: str, index_title: str = 
         "supplements": supplements,
         "appendix_tables": appendix_tables,
         "appendix_table_rows": appendix_table_rows,
+        "appendix_table_spans": appendix_table_spans,
         "appendix_styles": appendix_styles,
         "chapters": chapters,
         "deleted_headings": deleted_headings,
