@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from daily_check import FETCH_ERRORS, extract_current_date, fetch_text
 from parse_honbun import HISTORY_DATE_RE, HISTORY_NUMBER_RE, parse_honbun
 from search_index import build_search_index
-from reiki_common import MENU_URL
+from reiki_common import DATASET_ATTRIBUTION, MENU_URL
 
 SAFE_ID_RE = re.compile(r"^r\d+RG\d+$", re.I)
 
@@ -348,8 +348,14 @@ def main() -> int:
         if args.delay > 0 and not args.from_data:
             time.sleep(args.delay)
 
+    # Dataset attribution (amendment A1): additive meta.json field, carried
+    # identically in fetch and --from-data modes (single shared constant).
+    meta_attribution = dict(DATASET_ATTRIBUTION)
+    if current_date:
+        meta_attribution["content_current_date"] = current_date
     meta = {
         "name": "Higashimatsushima City ordinances static API",
+        "attribution": meta_attribution,
         "generated_at_utc": generated_at,
         "content_current_date": current_date,
         "menu_url": MENU_URL,

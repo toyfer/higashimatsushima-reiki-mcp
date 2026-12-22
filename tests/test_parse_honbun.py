@@ -6,8 +6,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from parse_honbun import (
     STYLE_SECTION_RE,
+    BodyLayerExtractionError,
     appendix_table_key,
     build_resource_map,
+    extract_body_layer,
     is_amendment_note,
     is_external_resource_only,
     parse_honbun,
@@ -922,3 +924,72 @@ class FigureAppendixTest(unittest.TestCase):
         self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, True, 2))
         self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, True))
         self.assertFalse(is_external_resource_only("別表第1\nその1\nその2\nその3", image, False, 3))
+
+
+# Synthetic page shaped like the real anatomy in DESIGN-d1-amendment.md:
+# head/title + chrome, primary (head/article lines + table_section +
+# form_section), secondary (h2 + datenumber), tab-area TOC, shoshi block
+# (taikei span + history table), duplicate main_rules rendering. The
+# *-marker strings occur only in regions excluded from the body layer.
+REAL_PRIMARY = (
+    '<div id="primary" class="joubun showhistory"><div id="primaryInner">'
+    "<p>○東松島市テスト条例</p><p>令和7年4月1日</p><p>条例第1号</p>"
+    '<div class="article"><p class="title"><span>(趣旨)</span></p><p><span>第1条</span>　本文。</p></div>'
+    '<div class="table_section"><p><span>別表第1</span></p><table><tr><td>項目</td></tr></table></div>'
+    '<div class="form_section"><p class="num"><span>様式第1号</span></p></div>'
+    "</div></div><!-- /本文 -->"
+)
+REAL_SECONDARY = (
+    '<div class="secondary"><div class="heading-area">'
+    '<h2 class="heading-lv2A">東松島市テスト条例</h2>'
+    '<p class="datenumber-area mt04">令和7年4月1日　条例第1号</p>'
+    "</div></div>"
+)
+REAL_PAGE = (
+    "<html><head><title>head-marker-title</title></head><body><p>chrome-marker</p>"
+    + REAL_PRIMARY
+    + REAL_SECONDARY
+    + '<div class="tab-area"><p class="toc_item-chapter">toc-marker</p></div>'
+    + '<div id="shoshi-inf" class="tab-body"><div class="shoshi"><div>'
+    + '<span class="taikei-item">第1編 総規</span></div>'
+    + "<table><tr><td>◆</td><td>令和7年4月1日</td><td>条例第1号</td></tr></table>"
+    + "</div></div><!-- /書誌情報 -->"
+    + '<div class="main_rules"><p>duplicate-marker</p></div>'
+    + "</body></html>"
+)
+
+
+class BodyLayerExtractionTest(unittest.TestCase):
+    def test_returns_primary_plus_secondary_verbatim_and_excludes_the_rest(self) -> None:
+        layer = extract_body_layer(REAL_PAGE)
+        self.assertEqual(layer, REAL_PRIMARY + REAL_SECONDARY)
+        for marker in ("head-marker-title", "chrome-marker", "toc-marker", "duplicate-marker", "taikei-item", "shoshi-inf", "main_rules"):
+            self.assertNotIn(marker, layer)
+
+    def test_accepts_id_secondary_variant_used_by_repo_fixtures(self) -> None:
+        page = REAL_PAGE.replace('<div class="secondary">', '<div id="secondary">')
+        expected = REAL_PRIMARY + REAL_SECONDARY.replace('<div class="secondary">', '<div id="secondary">')
+        self.assertEqual(extract_body_layer(page), expected)
+
+    def test_fails_when_primary_is_missing(self) -> None:
+        pages = (
+            "<html><body><p>primary なし</p></body></html>",
+            REAL_PAGE.replace("<!-- /本文 -->", ""),
+        )
+        for page in pages:
+            with self.subTest(page=page[:30]):
+                with self.assertRaises(BodyLayerExtractionError) as caught:
+                    extract_body_layer(page)
+                self.assertEqual(caught.exception.reason, "primary_missing")
+
+    def test_fails_when_secondary_is_missing(self) -> None:
+        page = "<html><body>" + REAL_PRIMARY + '<div class="tab-area">toc</div></body></html>'
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_missing")
+
+    def test_fails_when_tab_area_end_landmark_is_missing(self) -> None:
+        page = REAL_PAGE.replace('<div class="tab-area">', '<div class="not-tab-area">')
+        with self.assertRaises(BodyLayerExtractionError) as caught:
+            extract_body_layer(page)
+        self.assertEqual(caught.exception.reason, "secondary_end_missing")

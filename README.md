@@ -6,6 +6,11 @@
 - **公開静的 API 入口**: `https://toyfer.github.io/higashimatsushima-reiki-mcp/`
 - **Remote MCP エンドポイント**: `https://higashimatsushima-reiki-mcp.toys-master.dev/mcp`
 
+### データの出典と保存形式
+
+- **出典**: 東松島市例規集（[公式サイト](https://www.city.higashimatsushima.miyagi.jp/reiki/reiki_menu.html)）。条文等のテキストは著作権法第13条の対象資料です。最新かつ正本の条文は、東松島市の例規集（公式サイト）で確認してください。本データ（解析済み JSON）は、例規集の公開 HTML を機械的に解析し、加工して作成したものです。出典表示は `data/manifest.json` の `attribution` ブロックと公開 API の `api/meta.json` にも記録されます。
+- **保存形式**: リポジトリ内のデータ層（`data/laws/<id>/source.html`）には、取得ページ全体ではなく抽出された本文層（本文の primary 領域＋標題部 secondary 領域の逐語連結）だけを保存します。体系（classification）・沿革（history）は取得時に全文から解析して `law.json` に記録され、保存層からは再導出されません。
+
 ## プロジェクトの現在地と方向性
 
 初期構想では Cloudflare D1 への格納も視野に入れていましたが、維持コストとデータ同期の不整合をなくすため、現在は **「GitHub Pages 静的 JSON ＋ ビッググラム TF-IDF シャード ＋ ステートレス Cloudflare Worker」** を正式な本番アーキテクチャとして採用し、すでに全自動パイプラインで運用しています。

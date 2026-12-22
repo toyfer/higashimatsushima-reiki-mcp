@@ -1,22 +1,34 @@
 #!/usr/bin/env python3
-"""In-repo data layer for ordinance sources (DESIGN D1-D8, steps 1-3).
+"""In-repo data layer for ordinance sources (DESIGN D1-D8 + amendment A1).
 
-Layout (D1/D2)::
+Storage is governed by DESIGN amendment A1 (D1 revised): ``law.json`` is
+parsed from the full fetched page, but ``source.html`` stores only the
+extracted body layer -- the primary region plus the secondary region,
+verbatim (see ``parse_honbun.extract_body_layer``). The full page is
+never stored; a page whose body layer cannot be extracted fails closed
+and writes nothing for that law. ``classification`` and ``history`` come
+from the unstored 書誌情報 apparatus, so they are fetch-recorded fields
+(``FETCH_RECORDED_FIELDS``): kept in ``law.json``, excluded from the
+re-parse comparison, carried over on re-parse apply, and shape-checked
+only by validation.
+
+Layout (D1/D2 as amended)::
 
     data/
-      laws/<id>/source.html   decoded UTF-8 text exactly as the parser consumed it
+      laws/<id>/source.html   extracted body layer (primary + secondary, verbatim)
       laws/<id>/law.json      canonical parser output (no volatile builder fields, D3)
       manifest.json           per-law version tuple + dataset header
 
 The manifest header carries ``schema_version`` (law.json shape, starts at 1),
 ``parser_commit`` (the scripts-tree commit that produced the stored JSON),
-``generated_from`` (menu hash + content current date + law count) and the
-``fetched_at`` range.  Each per-law entry carries ``source_sha256`` (over the
-stored text, the re-parse identity), ``wire_sha256`` (the raw-byte digest
-``fetch_text`` already computes), ``text_sha256``, the real per-law
-``fetched_at``, ``index_title`` and ``source_url`` (D2), plus ``parse_warnings``
-copied from the stored JSON so informational warnings are recorded in the
-manifest entry as D5 requires.
+``generated_from`` (menu hash + content current date + law count), the
+``fetched_at`` range and the dataset ``attribution`` block.  Each per-law
+entry carries ``source_sha256`` (over the stored body layer, the re-parse
+identity), ``wire_sha256`` (the raw-byte digest ``fetch_text`` already
+computes over the full fetched page, recorded at fetch time only),
+``text_sha256``, the real per-law ``fetched_at``, ``index_title`` and
+``source_url`` (D2), plus ``parse_warnings`` copied from the stored JSON
+so informational warnings are recorded in the manifest entry as D5 requires.
 
 Stdlib only, no network anywhere in this module: ``store`` consumes text a
 caller already fetched, ``reparse`` reads only stored sources (D5) and
@@ -25,6 +37,7 @@ caller already fetched, ``reparse`` reads only stored sources (D5) and
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import re
@@ -34,12 +47,24 @@ from pathlib import Path
 from typing import Any, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from parse_honbun import parse_honbun
+from parse_honbun import (
+    HISTORY_DATE_RE,
+    HISTORY_NUMBER_RE,
+    BodyLayerExtractionError,
+    extract_body_layer,
+    parse_honbun,
+)
+from reiki_common import DATASET_ATTRIBUTION
 
 SUPPORTED_SCHEMA_VERSION = 1
 SAFE_ID_RE = re.compile(r"^r\d+RG\d+$", re.I)
 # Volatile builder fields are added at Pages-build time and never stored (D3).
 VOLATILE_FIELDS = ("fetched_at_utc", "menu_sha256", "content_current_date", "data_version")
+# Fetch-recorded fields (amendment A1): sourced from the 書誌情報 apparatus
+# of the full fetched page, which is not stored. Captured into law.json at
+# store time; re-parse must exclude them from comparison and carry the
+# stored values over on apply; validation checks presence/shape only.
+FETCH_RECORDED_FIELDS = ("classification", "history")
 COVERAGE_DROP_LIMIT = 0.10
 
 
@@ -63,12 +88,21 @@ def law_dir(data_root: Path, law_id: str) -> Path:
     return laws_dir(data_root) / law_id
 
 
+def _attribution_block(manifest: dict[str, Any]) -> dict[str, Any]:
+    block = dict(DATASET_ATTRIBUTION)
+    current_date = str((manifest.get("generated_from") or {}).get("content_current_date") or "")
+    if current_date:
+        block["content_current_date"] = current_date
+    return block
+
+
 def empty_manifest(schema_version: int = SUPPORTED_SCHEMA_VERSION, parser_commit: str = "") -> dict[str, Any]:
     return {
         "schema_version": schema_version,
         "parser_commit": parser_commit,
         "generated_from": {"menu_sha256": "", "content_current_date": "", "law_count": 0},
         "fetched_at_range": {"earliest": None, "latest": None},
+        "attribution": dict(DATASET_ATTRIBUTION),
         "laws": {},
     }
 
@@ -84,10 +118,13 @@ def load_manifest(data_root: Path) -> dict[str, Any]:
     data.setdefault("laws", {})
     data.setdefault("generated_from", {"menu_sha256": "", "content_current_date": "", "law_count": 0})
     data.setdefault("fetched_at_range", {"earliest": None, "latest": None})
+    data.setdefault("attribution", _attribution_block(data))
     return data
 
 
 def save_manifest(data_root: Path, manifest: dict[str, Any]) -> None:
+    # The store/save path always writes the attribution block (amendment A1).
+    manifest.setdefault("attribution", _attribution_block(manifest))
     path = manifest_path(data_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Sorted keys keep data commits diff-stable as laws are added/removed.
@@ -118,11 +155,14 @@ def _refresh_header(manifest: dict[str, Any], *, menu_sha256: str = "", content_
         generated_from["content_current_date"] = content_current_date
     generated_from["law_count"] = len(manifest.get("laws") or {})
     manifest["fetched_at_range"] = _fetched_at_range((manifest.get("laws") or {}).values())
+    manifest["attribution"] = _attribution_block(manifest)
 
 
-def _entry_from_fetch(fetch: dict[str, Any], law_data: dict[str, Any], *, text: str) -> dict[str, Any]:
+def _entry_from_fetch(fetch: dict[str, Any], law_data: dict[str, Any], *, source_text: str) -> dict[str, Any]:
+    # source_sha256 is over the stored body layer (the re-parse identity);
+    # wire_sha256 stays the fetch-time digest of the full page (amendment A1).
     return {
-        "source_sha256": sha256_text(text),
+        "source_sha256": sha256_text(source_text),
         "wire_sha256": str(fetch.get("wire_sha256") or ""),
         "text_sha256": str(law_data.get("text_sha256") or ""),
         "fetched_at": str(fetch.get("fetched_at") or ""),
@@ -139,7 +179,16 @@ def _store_one(data_root: Path, manifest: dict[str, Any], fetch: dict[str, Any])
     if "text" not in fetch:
         raise ValueError(f"fetch for {law_id} has no text")
     text = str(fetch["text"])
-    entry_probe = _entry_from_fetch(fetch, {}, text=text)
+    # Extract the body layer before anything is written: on failure this
+    # law fails with a named problem and nothing is stored for it (no
+    # whole-page fallback, amendment A1).
+    try:
+        layer = extract_body_layer(text)
+    except BodyLayerExtractionError as exc:
+        raise BodyLayerExtractionError(exc.reason, law_id=law_id) from exc
+    entry_probe = _entry_from_fetch(fetch, {}, source_text=layer)
+    # law.json is still parsed from the full fetched page, so title, dates,
+    # classification and history are all captured at store time.
     law_data = canonical_law(
         parse_honbun(
             text,
@@ -148,10 +197,10 @@ def _store_one(data_root: Path, manifest: dict[str, Any], fetch: dict[str, Any])
             index_title=entry_probe["index_title"],
         )
     )
-    entry = _entry_from_fetch(fetch, law_data, text=text)
+    entry = _entry_from_fetch(fetch, law_data, source_text=layer)
     directory = law_dir(data_root, law_id)
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "source.html").write_bytes(text.encode("utf-8"))
+    (directory / "source.html").write_bytes(layer.encode("utf-8"))
     (directory / "law.json").write_text(json.dumps(law_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     manifest.setdefault("laws", {})[law_id] = entry
     return entry
@@ -168,9 +217,12 @@ def store_law(
 ) -> dict[str, Any]:
     """Store one fetched law and update the manifest. Returns the manifest entry.
 
-    ``fetch`` keys: ``id``, ``text`` (decoded text as consumed by the parser),
-    ``wire_sha256`` (raw-byte digest from ``fetch_text``), ``source_url``,
-    ``index_title`` and the real per-law ``fetched_at``.
+    ``fetch`` keys: ``id``, ``text`` (the full decoded fetched page, parsed
+    for ``law.json``; only its extracted body layer is stored as
+    ``source.html``), ``wire_sha256`` (raw-byte digest of the full page
+    from ``fetch_text``), ``source_url``, ``index_title`` and the real
+    per-law ``fetched_at``. Raises ``BodyLayerExtractionError`` when the
+    page has no complete body layer; nothing is written for that law.
     """
     manifest = load_manifest(data_root)
     manifest.setdefault("schema_version", schema_version)
@@ -318,6 +370,19 @@ def validate_data(
         problems.append("missing_parser_commit")
     elif not str(manifest.get("parser_commit") or "").strip():
         problems.append("empty_parser_commit")
+    # Attribution block (amendment A1): the store/save path writes it on
+    # every new manifest, so its presence and source shape are required
+    # here; additional keys inside the block are tolerated (additive).
+    attribution = manifest.get("attribution")
+    if attribution is None:
+        problems.append("missing_attribution")
+    elif not isinstance(attribution, dict):
+        problems.append("bad_attribution_type")
+    else:
+        if not str(attribution.get("source_url") or "").strip():
+            problems.append("bad_attribution_source_url")
+        if not str(attribution.get("source_name") or "").strip():
+            problems.append("bad_attribution_source_name")
     entries: dict[str, Any] = manifest.get("laws") or {}
     if not isinstance(entries, dict):
         return problems + ["bad_laws_type"]
@@ -367,6 +432,32 @@ def validate_data(
         for field in VOLATILE_FIELDS:
             if field in law:
                 problems.append(f"volatile_field_in_canonical:{law_id}:{field}")
+        # Fetch-recorded fields (amendment A1) cannot be re-derived from
+        # the stored body layer, so they are checked for presence and
+        # shape only -- never for agreement with the stored source.
+        # Shape rules are the parser/builder ones: classification is a
+        # string; history is a list of {date, number} rows whose values
+        # match HISTORY_DATE_RE / HISTORY_NUMBER_RE.
+        for field in FETCH_RECORDED_FIELDS:
+            if field not in law:
+                problems.append(f"fetch_recorded_field_missing:{law_id}:{field}")
+                continue
+            if field == "classification":
+                if not isinstance(law[field], str):
+                    problems.append(f"bad_classification_type:{law_id}")
+            else:
+                history_value = law[field]
+                if not isinstance(history_value, list):
+                    problems.append(f"bad_history_type:{law_id}")
+                else:
+                    for history_entry in history_value:
+                        if not isinstance(history_entry, dict):
+                            problems.append(f"bad_history_entry:{law_id}")
+                            continue
+                        date_value = str(history_entry.get("date") or "")
+                        number_value = str(history_entry.get("number") or "")
+                        if not HISTORY_DATE_RE.match(date_value) or not HISTORY_NUMBER_RE.match(number_value):
+                            problems.append(f"bad_history_row:{law_id}:{date_value[:20]}:{number_value[:20]}")
         if entry.get("source_url") and law.get("source_url") != entry.get("source_url"):
             problems.append(f"source_url_mismatch:{law_id}")
         if "index_title" in entry and law.get("index_title") != entry.get("index_title"):
@@ -413,7 +504,9 @@ def reparse_data(data_root: Path, *, parser_commit: str = "", apply: bool = Fals
     """Offline re-parse of every stored source (zero network, D5).
 
     Returns the change report: per law whether the canonical JSON changed and
-    the warning delta classified blocking/informational/unclassified.  With
+    the warning delta classified blocking/informational/unclassified.  The
+    comparison excludes FETCH_RECORDED_FIELDS and --apply carries their
+    stored values over.  With
     ``apply=True`` changed JSON is written back and the manifest updated, but
     only when no blocking/unclassified warning was newly added and no law
     failed to re-parse; otherwise the report carries ``refused`` and nothing
@@ -466,7 +559,16 @@ def reparse_data(data_root: Path, *, parser_commit: str = "", apply: bool = Fals
             laws[law_id] = {"changed": False, "error": f"parse_error:{exc!r}"}
             summary["errors"] += 1
             continue
-        changed = reparsed != stored
+        # Fetch-recorded fields are not re-derivable from the stored body
+        # layer (the layer re-parse yields "" / [] for them): carry the
+        # stored values over and exclude the fields from comparison, so
+        # an --apply can never wipe them (amendment A1).
+        for field in FETCH_RECORDED_FIELDS:
+            if field in stored:
+                reparsed[field] = copy.deepcopy(stored[field])
+        changed = {k: v for k, v in reparsed.items() if k not in FETCH_RECORDED_FIELDS} != {
+            k: v for k, v in stored.items() if k not in FETCH_RECORDED_FIELDS
+        }
         added, removed = _warning_delta(
             list(stored.get("parse_warnings") or []), list(reparsed.get("parse_warnings") or [])
         )
@@ -587,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_store = sub.add_parser("store", help="Store fetched (text, wire_digest) entries + index metadata")
     p_store.add_argument("--data-root", default="data")
-    p_store.add_argument("--input", required=True, help="JSON list of {id,text|source_path,wire_sha256,source_url,index_title,fetched_at}")
+    p_store.add_argument("--input", required=True, help="JSON list of {id,text(full fetched page)|source_path,wire_sha256,source_url,index_title,fetched_at}")
     p_store.add_argument("--parser-commit", default="")
     p_store.add_argument("--menu-sha256", default="")
     p_store.add_argument("--content-current-date", default="")

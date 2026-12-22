@@ -15,6 +15,67 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reiki_common import clean_text
 
 PRIMARY_RE = re.compile(r'<div id="primary".*?<!-- /本文 -->', re.S)
+# Body-layer storage (DESIGN amendment A1 revising D1): only the primary
+# region and the secondary region of a fetched page are stored in-repo,
+# each verbatim and concatenated in document order -- never the whole
+# page. The primary region is exactly the PRIMARY_RE span that
+# extract_structured_lines already scopes parsing to. The secondary
+# region starts at the first div after the primary region whose id or
+# class identifies it as "secondary" (the amendment names
+# <div class="secondary">; this repo's page fixtures model the same
+# region as <div id="secondary">, so either identity marks it) and ends
+# where the next landmark after it, the tab-area, begins: on the measured
+# page anatomy (DESIGN-d1-amendment.md) the tab-area TOC tab is the first
+# element after the secondary div, so its opening tag is the deterministic
+# end boundary and everything from there on (TOC, 書誌情報, duplicate
+# renderings, template chrome) stays out of the stored layer.
+_SECONDARY_DIV_RE = re.compile(r"<div\b[^>]*>", re.I)
+_ANY_TAG_RE = re.compile(r"<[A-Za-z][^>]*>")
+_ID_CLASS_ATTR_RE = re.compile(r'(?:id|class)\s*=\s*"([^"]*)"', re.I)
+
+
+class BodyLayerExtractionError(ValueError):
+    """Named failure when a fetched page has no complete body layer."""
+
+    def __init__(self, reason: str, *, law_id: str = "") -> None:
+        self.reason = reason
+        self.law_id = law_id
+        where = f":{law_id}" if law_id else ""
+        super().__init__(f"body_layer_extraction_failed{where}:{reason}")
+
+
+def _tag_marks(tag_text: str, token: str) -> bool:
+    return any(token in match.group(1).split() for match in _ID_CLASS_ATTR_RE.finditer(tag_text))
+
+
+def extract_body_layer(html: str) -> str:
+    """Return the stored body layer: primary region + secondary region.
+
+    Both regions are verbatim slices of the fetched page, concatenated in
+    document order. Raises BodyLayerExtractionError (``primary_missing``,
+    ``secondary_missing`` or ``secondary_end_missing`` when the tab-area
+    end landmark is absent) -- there is no whole-page fallback.
+    """
+    primary = PRIMARY_RE.search(html)
+    if primary is None:
+        raise BodyLayerExtractionError("primary_missing")
+    secondary_start = None
+    for tag in _SECONDARY_DIV_RE.finditer(html, primary.end()):
+        if _tag_marks(tag.group(0), "secondary"):
+            secondary_start = tag.start()
+            break
+    if secondary_start is None:
+        raise BodyLayerExtractionError("secondary_missing")
+    secondary_end = None
+    for tag in _ANY_TAG_RE.finditer(html, secondary_start):
+        if _tag_marks(tag.group(0), "tab-area"):
+            secondary_end = tag.start()
+            break
+    if secondary_end is None:
+        raise BodyLayerExtractionError("secondary_end_missing")
+    return primary.group(0) + html[secondary_start:secondary_end]
+
+
 # The page repeats every structural heading in a table of contents before the
 # body. TOC rows are <p class="toc_item-chapter"> / "toc_item-section" /
 # "toc_item-supplement" and may or may not carry a (第N条―第M条) range, so they
