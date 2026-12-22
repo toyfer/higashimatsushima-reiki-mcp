@@ -849,16 +849,29 @@ class FigureAppendixTest(unittest.TestCase):
         self.assertTrue(any(w.startswith("external_resource_only:別表第3") for w in law["parse_warnings"]))
 
     def test_extra_caption_beyond_figure_count_stays_unverified(self) -> None:
-        # Two figures but three caption lines: the third line cannot be a
-        # per-figure caption, so the unverified warning must still fire.
+        # Two figures but three caption lines, all before the figures: the
+        # extra line cannot be a per-figure caption, and no body text follows
+        # the figures, so the unverified warning must still fire.
         second = (
             '<div><div class="eline"><div class="figure_frame cm">'
             '<p><img src="word/r122IG00000999.jpg" alt="画像2"/></p></div></div></div>'
         )
         extra = '<div><div class="eline"><p><span>補足説明の行である。</span></p></div></div>'
-        law = self.parse_variant(self.FIGURE_LINE, self.FIGURE_LINE + "\n" + second + "\n" + extra + "\n" + extra.replace("補足説明の行である。", "もう1行の補足である。"))
+        law = self.parse_variant(
+            self.FIGURE_LINE,
+            extra + "\n" + extra.replace("補足説明の行である。", "もう1行の補足である。") + "\n" + self.FIGURE_LINE + "\n" + second,
+        )
         self.assertEqual(len(law["resources"]), 2)
         self.assertIn("figure_caption_lines_unverified:別表第2(第20条関係)", law["parse_warnings"])
+
+    def test_figure_inside_prose_appendix_is_complete_without_warning(self) -> None:
+        # r122RG00000758 別紙 shape: substantive prose lines follow the figure,
+        # which verifies the appendix is not a caption-only figure table.
+        extra = '<div><div class="eline"><p><span>本文の続きの行である。</span></p></div></div>'
+        law = self.parse_variant(self.FIGURE_LINE, self.FIGURE_LINE + "\n" + extra + "\n" + extra)
+        self.assertEqual(law["appendix_table_resource_index"], [None, 0])
+        self.assertFalse(any(w.startswith("figure_") for w in law["parse_warnings"]))
+        self.assertFalse(any(w.startswith("external_resource_only") for w in law["parse_warnings"]))
 
     def test_unresolved_figure_src_warns_and_creates_no_resource(self) -> None:
         for src, expected in (
