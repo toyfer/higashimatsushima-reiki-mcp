@@ -183,7 +183,7 @@ test("AUTH_TOKEN enforces Bearer auth on POST /mcp while keeping GET/live/health
 
     // Raw Requests: helpers.request() now sends a valid Bearer by default, so
     // the missing-header case must be built without it to stay missing.
-    for (const headers of [{}, { Authorization: "Bearer wrong-token" }, { Authorization: "test-secret" }]) {
+    for (const headers of [{}, { Authorization: "Bearer wrong-token" }, { Authorization: "wrong-token" }]) {
       const res = await worker.fetch(
         new Request("http://localhost/mcp", {
           method: "POST",
@@ -196,7 +196,7 @@ test("AUTH_TOKEN enforces Bearer auth on POST /mcp while keeping GET/live/health
       assert.equal((await res.json()).error.code, -32001);
     }
 
-    for (const scheme of ["Bearer", "bearer"]) {
+    for (const scheme of ["Bearer", "bearer", "BEARER"]) {
       const res = await worker.fetch(request("/mcp", payload, "POST", { Authorization: `${scheme} test-secret` }), env);
       assert.equal(res.status, 200, scheme);
       const body = await res.json();
@@ -210,6 +210,17 @@ test("AUTH_TOKEN enforces Bearer auth on POST /mcp while keeping GET/live/health
         "get_unit",
       ]);
     }
+
+    // SPEC §3.2: the raw token (no Bearer prefix) is accepted too.
+    const raw = await worker.fetch(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "test-secret" },
+        body: JSON.stringify(payload),
+      }),
+      env
+    );
+    assert.equal(raw.status, 200, "raw token without Bearer prefix");
 
     for (const path of ["/live", "/mcp", "/health"]) {
       const res = await worker.fetch(new Request(`http://localhost${path}`), env);
@@ -340,8 +351,13 @@ test("HTTP routing handles OPTIONS preflight, discovery JSON, 405, and 404", asy
     const root = await worker.fetch(new Request("http://localhost/"), {});
     assert.equal(root.status, 200);
     const rootJson = await root.json();
-    assert.equal(rootJson.endpoints?.mcp, "/mcp");
-    assert.equal(rootJson.tools.length, 7);
+    assert.deepEqual(rootJson, {
+      server: "higashimatsushima-reiki-mcp",
+      version: "0.2.0",
+      status: "ok",
+      transport: "streamable-http (stateless)",
+      endpoint: "POST /mcp",
+    });
 
     const mcpGet = await worker.fetch(new Request("http://localhost/mcp"), {});
     assert.equal(mcpGet.status, 200);

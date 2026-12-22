@@ -4,6 +4,32 @@ const LAW_ID_RE = /^r\d+RG\d+$/i;
 const CANONICAL_ID_RE = /^r(\d+)rg(\d+)$/i;
 const CACHE_TTL_SECONDS = 300;
 const PROTOCOL_VERSION = "2024-11-05";
+const SERVER_NAME = "higashimatsushima-reiki-mcp";
+const SERVER_VERSION = "0.2.0";
+
+// SPEC §5.2 JSON-line logger: one console.log(JSON.stringify({srv, event, ...}))
+// per event, snake_case event names. Never throws, and never logs credential
+// values or request bodies: denylisted keys and non-primitive values are
+// dropped structurally, so a caller cannot leak them by accident.
+const LOG_DENY_KEY = /token|password|secret|authorization|credential|body|text|header/i;
+export function logEvent(event, fields) {
+  try {
+    const rec = { srv: SERVER_NAME, event: String(event) };
+    if (fields) {
+      for (const key of Object.keys(fields)) {
+        if (key === "srv" || key === "event" || LOG_DENY_KEY.test(key)) continue;
+        const v = fields[key];
+        if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+          rec[key] = v;
+        }
+      }
+    }
+    console.log(JSON.stringify(rec));
+  } catch {
+    // Logging must never throw into request handling.
+  }
+}
+logEvent("startup", {});
 
 const POSTING_SHARD_COUNT = 16;
 const CHUNK_SHARD_SIZE = 500;
@@ -70,12 +96,15 @@ function bytesEqual(left, right) {
   return difference === 0;
 }
 
-async function bearerOk(authHeader, token) {
+export async function bearerOk(authHeader, token) {
+  // SPEC §3.2: accept the token with or without a `Bearer ` prefix (prefix
+  // match is case-insensitive). The comparison below stays timing-safe.
+  const prefix = "Bearer ";
   const value = String(authHeader || "");
-  if (value.length < "Bearer ".length || value.slice(0, "Bearer ".length).toLowerCase() !== "bearer ") {
-    return false;
-  }
-  const presented = value.slice("Bearer ".length);
+  const presented =
+    value.length >= prefix.length && value.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
+      ? value.slice(prefix.length)
+      : value;
   if (!presented) return false;
   const hashes = await Promise.all([sha256Bytes(presented), sha256Bytes(token)]);
   return bytesEqual(hashes[0], hashes[1]);
@@ -104,18 +133,22 @@ async function fetchPagesJson(env, path, options = {}) {
       cf: { cacheTtl: CACHE_TTL_SECONDS, cacheEverything: true },
     });
   } catch (error) {
+    logEvent("upstream_failure", { endpoint: path, status: 0, reason: "network" });
     throw new ToolExecutionError(`Pages fetch failed: network ${error instanceof Error ? error.message : String(error)} ${url}`);
   }
   if (response.status === 404) {
     if (options.allowNotFound) return null;
+    logEvent("upstream_failure", { endpoint: path, status: response.status });
     throw new PagesNotFoundError(url);
   }
   if (!response.ok) {
+    logEvent("upstream_failure", { endpoint: path, status: response.status });
     throw new ToolExecutionError(`Pages fetch failed: ${response.status} ${url}`);
   }
   try {
     return await response.json();
   } catch {
+    logEvent("upstream_failure", { endpoint: path, status: response.status, reason: "invalid_json" });
     throw new ToolExecutionError(`Pages fetch failed: invalid JSON ${url}`);
   }
 }
@@ -1998,6 +2031,9 @@ const TOOLS = [
 
 async function handleMcpImpl(request, env, enforceAuth) {
   if (request.method === "GET") {
+    if ((request.headers.get("accept") || "").indexOf("text/event-stream") !== -1) {
+      return new Response(null, { status: 405, headers: { Allow: "POST, OPTIONS" } });
+    }
     return jsonResponse({
       name: "higashimatsushima-reiki-mcp",
       transport: "streamable-http (stateless JSON-RPC over POST)",
@@ -2015,6 +2051,7 @@ async function handleMcpImpl(request, env, enforceAuth) {
     // AUTH_TOKEN must refuse instead of serving POST /mcp. The
     // OAuth-validated path (handleMcpCore) passes enforceAuth=false.
     if (!env || !env.AUTH_TOKEN) {
+      logEvent("auth_configuration_error", { config: "AUTH_TOKEN", reason: "unset" });
       return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: server authentication is not configured" } }, 503);
     }
     const authorization = request.headers.get("authorization") || "";
@@ -2061,7 +2098,7 @@ async function handleMcpImpl(request, env, enforceAuth) {
           result: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
-            serverInfo: { name: "higashimatsushima-reiki-mcp", version: "0.2.0" },
+            serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           },
         });
       } else if (method === "ping") {
@@ -2152,11 +2189,11 @@ const legacyWorker = {
       }
       if (url.pathname === "/") {
         return jsonResponse({
-          name: "higashimatsushima-reiki-mcp",
-          description: "MCP wrapper for the Higashimatsushima City ordinances static API on GitHub Pages. The city site remains the primary source.",
-          endpoints: { mcp: "/mcp", health: "/health", live: "/live" },
-          tools: TOOLS.map((tool) => tool.name),
-          pages_base: pagesBase(env || {}),
+          server: SERVER_NAME,
+          version: SERVER_VERSION,
+          status: "ok",
+          transport: "streamable-http (stateless)",
+          endpoint: "POST /mcp",
         });
       }
       return jsonResponse({ error: "Not found", endpoints: { mcp: "/mcp", health: "/health", live: "/live" } }, 404);
@@ -2181,6 +2218,46 @@ function handleLegacyFetch(request, env) {
 const OAUTH_SUBJECT = "toyfer";
 const OAUTH_SCOPES_SUPPORTED = ["mcp", "offline_access"];
 const SERVER_LABEL = "higashimatsushima-reiki-mcp";
+
+// SPEC §3.1 (consent half): consent always grants `mcp`; `offline_access` is
+// granted only when requested. Requested scopes outside the supported set
+// are dropped.
+export function consentGrantedScopes(requested) {
+  const req = Array.isArray(requested) ? requested : [];
+  const granted = req.filter(function (s) {
+    return typeof s === "string" && OAUTH_SCOPES_SUPPORTED.indexOf(s) !== -1;
+  });
+  const out = ["mcp"];
+  if (granted.indexOf("offline_access") !== -1) out.push("offline_access");
+  return out;
+}
+
+// SPEC §3.1 (handler half): scopes the provider validated for this token.
+// The library exposes them as `ctx.auth.scope` (from its token record); the
+// props issued at consent also carry `scope`, so accept either carrier.
+export function grantedScopes(ctx) {
+  const out = [];
+  function add(v) {
+    const list = Array.isArray(v) ? v : typeof v === "string" ? v.split(/\s+/) : [];
+    for (const s of list) {
+      if (typeof s === "string" && s && out.indexOf(s) === -1) out.push(s);
+    }
+  }
+  if (!ctx || typeof ctx !== "object") return out;
+  if (ctx.auth) {
+    add(ctx.auth.scope);
+    add(ctx.auth.scopes);
+  }
+  if (ctx.props) {
+    add(ctx.props.scope);
+    add(ctx.props.scopes);
+  }
+  return out;
+}
+
+export function hasMcpScope(ctx) {
+  return grantedScopes(ctx).indexOf("mcp") !== -1;
+}
 
 async function secretOk(given, expected) {
   const hashes = await Promise.all([sha256Bytes(given), sha256Bytes(expected)]);
@@ -2236,7 +2313,10 @@ function authorizeFormHtml(handle, errorMsg, details) {
 
 async function handleAuthorize(request, env) {
   const oauth = env.OAUTH_PROVIDER;
-  if (!env.OAUTH_PASSWORD) return textRes("OAuth is not configured on this server (OAUTH_PASSWORD is unset).", 503);
+  if (!env.OAUTH_PASSWORD) {
+    logEvent("auth_configuration_error", { config: "OAUTH_PASSWORD", reason: "unset" });
+    return textRes("OAuth is not configured on this server (OAUTH_PASSWORD is unset).", 503);
+  }
   try {
     if (request.method === "GET") {
       const authRequest = await oauth.parseAuthRequest(request);
@@ -2256,13 +2336,13 @@ async function handleAuthorize(request, env) {
         return htmlRes(authorizeFormHtml(handle, "Invalid password. Try again.", null), 401);
       }
       const approved = await oauth.approveConsent(request, handle);
-      const granted = approved.request.scope.filter(function (s) { return OAUTH_SCOPES_SUPPORTED.indexOf(s) !== -1; });
+      const granted = consentGrantedScopes(approved.request.scope);
       const result = await oauth.completeAuthorization({
         request: approved.request,
         userId: OAUTH_SUBJECT,
         metadata: {},
-        scope: granted.length ? granted : ["mcp"],
-        props: { userId: OAUTH_SUBJECT }
+        scope: granted,
+        props: { userId: OAUTH_SUBJECT, scope: granted }
       });
       approved.headers.set("Location", result.redirectTo);
       return new Response(null, { status: 302, headers: approved.headers });
@@ -2287,9 +2367,24 @@ const oauthDefaultHandler = {
 };
 
 // apiHandler: invoked by the provider only after the OAuth access token has
-// been validated; the caller's identity is in ctx.props. No AUTH_TOKEN check here.
-const mcpApiHandler = {
-  async fetch(request, env) {
+// been validated; the caller's identity is in ctx.props. No AUTH_TOKEN check
+// here (the static-Bearer fast path in handleFetch is the separate route).
+// SPEC §3.1: the library advertises `requiredScopes` but does not enforce
+// it, so the handler itself requires the granted scopes to include `mcp`
+// and fails closed (403 insufficient_scope) when they do not.
+export const mcpApiHandler = {
+  async fetch(request, env, ctx) {
+    if (!hasMcpScope(ctx)) {
+      logEvent("insufficient_scope", { required: "mcp" });
+      return new Response(JSON.stringify({ error: "insufficient_scope" }), {
+        status: 403,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="mcp"',
+        },
+      });
+    }
     return handleMcpCore(request, env);
   }
 };
@@ -2334,11 +2429,15 @@ async function oauthFetch(request, env, ctx) {
   // closed when AUTH_TOKEN is unset (SPEC §3.3), so this fallback never
   // serves POST /mcp unauthenticated; the plain-Node test suite (no KV, no
   // workerd modules) authenticates with a fixture AUTH_TOKEN instead.
-  if (!env || !env.OAUTH_KV) return handleLegacyFetch(request, env);
+  if (!env || !env.OAUTH_KV) {
+    logEvent("config_missing", { config: "OAUTH_KV" });
+    return handleLegacyFetch(request, env);
+  }
   let lib;
   try {
     lib = await loadOAuthLib();
   } catch {
+    logEvent("auth_configuration_error", { config: "oauth_lib", reason: "load_failed" });
     return handleLegacyFetch(request, env);
   }
   return oauthProviderFor(lib, new URL(request.url).origin).fetch(request, env, ctx);

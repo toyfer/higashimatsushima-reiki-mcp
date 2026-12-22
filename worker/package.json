@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "wrangler dev -c wrangler.dev.jsonc",
+    "deploy": "node scripts/build-wrangler-config.mjs && wrangler deploy -c wrangler.deploy.jsonc",
     "check": "node --check src/index.js",
     "test": "node --test test/*.test.mjs"
   },

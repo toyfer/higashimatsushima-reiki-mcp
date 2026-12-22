@@ -1,2 +1,7 @@
-AUTH_TOKEN=replace-me
-OAUTH_PASSWORD=replace-me
+# Every secret the Worker code reads (SPEC §6.2). Placeholders only --
+# copy to .dev.vars (gitignored) and fill in your own values.
+AUTH_TOKEN=REPLACE_WITH_YOUR_AUTH_TOKEN
+OAUTH_PASSWORD=REPLACE_WITH_YOUR_OAUTH_PASSWORD
+# Non-secret var (not a Worker secret): the published Pages base URL.
+# Defaults to the value in wrangler.jsonc vars; uncomment to override locally.
+# PAGES_BASE=https://toyfer.github.io/higashimatsushima-reiki-mcp
