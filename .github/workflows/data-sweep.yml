@@ -1,0 +1,193 @@
+name: Data sweep (fetch and store ordinance bodies)
+
+# Design step 5 PR-A: dispatch-only fetch -> changed-only store sweep.
+# This workflow only records a data commit (data/laws/** +
+# data/manifest.json); it publishes nothing (visibility rewiring is
+# PR-B, after backfill equivalence is verified) and it has no schedule.
+# A push made with GITHUB_TOKEN does not trigger other workflows, so
+# nothing downstream runs from the data commit by itself.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'weekly fetches every indexed law; daily-diff fetches only new/retitled/moved/manifest-missing laws'
+        required: true
+        default: weekly
+        type: choice
+        options:
+          - weekly
+          - daily-diff
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Fetch and store changed laws
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          # Full history so the bounded rebase-retry below can rebase a
+          # diverged data commit onto the moved branch tip.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Preserve previous index and pre-run manifest
+        # The committed status file is the previous index for
+        # daily-diff; snapshot it (and the manifest, for the validate
+        # count-drop guard) before collection overwrites the index.
+        run: |
+          if [ -f data/status/latest.json ]; then
+            cp data/status/latest.json previous-index.json
+          else
+            printf '{"laws": []}\n' > previous-index.json
+          fi
+          if [ -f data/manifest.json ]; then
+            cp data/manifest.json pre-run-manifest.json
+          fi
+
+      - name: Collect ordinance index
+        run: python scripts/daily_check.py --mode collect --delay 0.35
+
+      - name: Run data sweep
+        id: sweep
+        env:
+          SWEEP_MODE: ${{ inputs.mode }}
+        run: |
+          driver_exit=0
+          if [ "$SWEEP_MODE" = "daily-diff" ]; then
+            python scripts/data_sweep.py --mode daily-diff --index data/status/latest.json --previous-index previous-index.json --data-root data --coverage-report coverage-report.json --delay 0.35 || driver_exit=$?
+          else
+            python scripts/data_sweep.py --mode weekly --index data/status/latest.json --data-root data --coverage-report coverage-report.json --delay 0.35 || driver_exit=$?
+          fi
+          echo "driver_exit=$driver_exit" >> "$GITHUB_OUTPUT"
+
+      - name: Compute sweep counts and commit message
+        id: counts
+        if: always()
+        env:
+          SWEEP_MODE: ${{ inputs.mode }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+          from datetime import datetime, timezone
+
+          sys.path.insert(0, "scripts")
+          import data_layer
+
+          coverage = {}
+          coverage_path = pathlib.Path("coverage-report.json")
+          if coverage_path.exists():
+              coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
+          counts = coverage.get("counts") or {}
+          stored = int(counts.get("stored") or 0)
+          failed = int(counts.get("failed") or 0)
+
+          pre_path = pathlib.Path("pre-run-manifest.json")
+          post_path = pathlib.Path("data/manifest.json")
+          pre = (
+              json.loads(pre_path.read_text(encoding="utf-8"))
+              if pre_path.exists()
+              else {"laws": {}, "parser_commit": "", "schema_version": 1}
+          )
+          post = json.loads(post_path.read_text(encoding="utf-8")) if post_path.exists() else pre
+          diff_counts = data_layer.diff_manifests(pre, post)["counts"]
+          added = int(diff_counts.get("added") or 0)
+          deleted = int(diff_counts.get("deleted") or 0)
+          source_only = int(diff_counts.get("source_only_churn") or 0)
+          text = int(diff_counts.get("text_revision") or 0)
+          retitled = int(diff_counts.get("retitled") or 0)
+          changed = source_only + text + retitled
+          trigger = "sweep-weekly" if os.environ.get("SWEEP_MODE", "weekly") == "weekly" else "sweep-daily"
+          date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+          parser_sha7 = str(post.get("parser_commit") or "")[:7]
+          schema = post.get("schema_version", 1)
+          # DESIGN section 5 message convention:
+          # data: <trigger> <date> -- +A/-D/~C laws (source-only S, text T), parser <sha7>, schema vN
+          message = f"data: {trigger} {date} — +{added}/-{deleted}/~{changed} laws (source-only {source_only}, text {text}), parser {parser_sha7}, schema v{schema}"
+          outputs = {
+              "stored": str(stored),
+              "failed": str(failed),
+              "commit_message": message,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for key, value in outputs.items():
+                  fh.write(f"{key}={value}\n")
+          print(message)
+          PY
+
+      - name: Validate stored data
+        if: steps.counts.outputs.stored != '' && steps.counts.outputs.stored != '0'
+        run: |
+          args=(validate --data-root data)
+          if [ -f pre-run-manifest.json ]; then
+            args+=(--previous-manifest pre-run-manifest.json)
+          fi
+          python scripts/data_layer.py "${args[@]}"
+
+      - name: Commit and push data changes
+        if: steps.counts.outputs.stored != '' && steps.counts.outputs.stored != '0'
+        env:
+          COMMIT_MESSAGE: ${{ steps.counts.outputs.commit_message }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Commit scope is exactly the data paths; the collected
+          # status file stays owned by the daily check workflow.
+          git add data/laws data/manifest.json
+          if git diff --cached --quiet; then
+            echo "No data changes to commit."
+            exit 0
+          fi
+          git commit -m "$COMMIT_MESSAGE"
+          # Bounded rebase-retry (3 attempts, never a force push): a
+          # raced push rebases onto the moved tip, then retries.
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:$REF_NAME"; then
+              exit 0
+            fi
+            echo "push attempt $attempt failed"
+            if [ "$attempt" -lt 3 ]; then
+              git fetch origin "$REF_NAME"
+              git rebase "origin/$REF_NAME"
+              sleep $((attempt * 5))
+            fi
+          done
+          echo "::error::push failed after 3 attempts"
+          exit 1
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-sweep-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: coverage-report.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Fail when the sweep reported failures
+        # Runs last, after any good laws were committed and the
+        # coverage report was uploaded: driver failures fail the job
+        # here, not before the commit.
+        if: always() && steps.sweep.outputs.driver_exit != '' && steps.sweep.outputs.driver_exit != '0'
+        env:
+          DRIVER_EXIT: ${{ steps.sweep.outputs.driver_exit }}
+        run: |
+          echo "::error::data sweep reported failed laws (driver exit $DRIVER_EXIT); see the coverage report artifact"
+          exit 1

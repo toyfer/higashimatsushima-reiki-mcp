@@ -246,6 +246,231 @@ class StoreTest(unittest.TestCase):
             self.assertFalse((root / "laws" / "r122RG00000003").exists())
 
 
+class SweepStoreTest(unittest.TestCase):
+    def test_unchanged_law_is_untouched_byte_for_byte_including_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            page = make_page("A", "a。")
+            first = fetch_for("r122RG00000001", page, wire_sha256="wire-1", title="A", fetched_at="2026-12-01T01:00:00+00:00")
+            report = data_layer.store_sweep_laws(root, [first], parser_commit="p1")
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["unchanged"], [])
+            self.assertEqual(report["counts"], {"stored": 1, "unchanged": 0, "failed": 0})
+            law_dir = root / "laws" / "r122RG00000001"
+            before = {
+                "manifest": (root / "manifest.json").read_bytes(),
+                "source": (law_dir / "source.html").read_bytes(),
+                "law": (law_dir / "law.json").read_bytes(),
+            }
+            # Identical content, later real fetch time, even a new parser
+            # commit: nothing may churn (no fetched_at update, no save).
+            again = fetch_for("r122RG00000001", page, wire_sha256="wire-1", title="A", fetched_at="2026-12-08T01:00:00+00:00")
+            report = data_layer.store_sweep_laws(root, [again], parser_commit="p2-newer")
+            self.assertEqual(report["stored"], [])
+            self.assertEqual(report["unchanged"], ["r122RG00000001"])
+            self.assertEqual(report["failed"], [])
+            self.assertEqual((root / "manifest.json").read_bytes(), before["manifest"])
+            self.assertEqual((law_dir / "source.html").read_bytes(), before["source"])
+            self.assertEqual((law_dir / "law.json").read_bytes(), before["law"])
+            entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            self.assertEqual(entry["fetched_at"], "2026-12-01T01:00:00+00:00")
+            self.assertEqual(data_layer.load_manifest(root)["parser_commit"], "p1")
+
+    def test_mixed_batch_stores_only_the_changed_law(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_sweep_laws(
+                root,
+                [fetch_for("r122RG00000001", make_page("A", "a。"), wire_sha256="w1", fetched_at="2026-12-01T00:00:00+00:00")],
+                parser_commit="p1",
+            )
+            report = data_layer.store_sweep_laws(
+                root,
+                [
+                    fetch_for("r122RG00000001", make_page("A", "a。"), wire_sha256="w1", fetched_at="2026-12-08T00:00:00+00:00"),
+                    fetch_for("r122RG00000002", make_page("B", "b。"), wire_sha256="w2", fetched_at="2026-12-08T00:00:00+00:00"),
+                ],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["stored"], ["r122RG00000002"])
+            self.assertEqual(report["unchanged"], ["r122RG00000001"])
+            self.assertEqual(report["failed"], [])
+            manifest = data_layer.load_manifest(root)
+            self.assertEqual(manifest["laws"]["r122RG00000001"]["fetched_at"], "2026-12-01T00:00:00+00:00")
+            self.assertEqual(sorted(manifest["laws"]), ["r122RG00000001", "r122RG00000002"])
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_source_only_churn_stores(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            page = make_page("A", "a。")
+            data_layer.store_sweep_laws(root, [fetch_for("r122RG00000001", page, wire_sha256="w1")], parser_commit="p1")
+            old_entry = dict(data_layer.load_manifest(root)["laws"]["r122RG00000001"])
+            # Layer-internal markup change that cannot change parsed text:
+            # source_sha256 moves, text_sha256 does not -- cosmetic churn.
+            churned = page.replace("<p>(趣旨)</p>", '<p class="note">(趣旨)</p>')
+            self.assertNotEqual(churned, page)
+            report = data_layer.store_sweep_laws(
+                root,
+                [fetch_for("r122RG00000001", churned, wire_sha256="w2", fetched_at="2026-12-08T00:00:00+00:00")],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["unchanged"], [])
+            new_entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            self.assertNotEqual(new_entry["source_sha256"], old_entry["source_sha256"])
+            self.assertEqual(new_entry["text_sha256"], old_entry["text_sha256"])
+            self.assertEqual(new_entry["wire_sha256"], "w2")
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_text_revision_stores(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            data_layer.store_sweep_laws(root, [fetch_for("r122RG00000001", make_page("A", "a。"), wire_sha256="w1")], parser_commit="p1")
+            old_entry = dict(data_layer.load_manifest(root)["laws"]["r122RG00000001"])
+            report = data_layer.store_sweep_laws(
+                root,
+                [fetch_for("r122RG00000001", make_page("A", "a改。"), wire_sha256="w2")],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            new_entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            self.assertNotEqual(new_entry["text_sha256"], old_entry["text_sha256"])
+            self.assertNotEqual(new_entry["source_sha256"], old_entry["source_sha256"])
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_wire_only_change_records_new_wire_and_counts_as_stored(self) -> None:
+        # D4 hash-pair decision (documented on store_sweep_laws): a
+        # wire-only change is recorded -- new wire_sha256 + real
+        # fetched_at land in the manifest entry and the law reports as
+        # stored -- because wire_sha256 is a fetch-time record and a
+        # stale value would keep the sweep filter permanently dirty.
+        # In this chrome-only case source/text identity is unchanged
+        # and nothing parsed changes, so the rewritten law files are
+        # byte-identical and the commit diff is manifest-only (the
+        # apparatus case below is the exception F1 records).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            page = make_page("A", "a。")
+            data_layer.store_sweep_laws(
+                root,
+                [fetch_for("r122RG00000001", page, wire_sha256="w1", fetched_at="2026-12-01T00:00:00+00:00")],
+                parser_commit="p1",
+            )
+            old_entry = dict(data_layer.load_manifest(root)["laws"]["r122RG00000001"])
+            law_dir = root / "laws" / "r122RG00000001"
+            before_source = (law_dir / "source.html").read_bytes()
+            before_law = (law_dir / "law.json").read_bytes()
+            # Chrome outside the stored body layer: excluded from the
+            # layer and from the parsed text, so only the wire differs.
+            wire_page = page.replace("chrome-marker", "chrome-marker-v2")
+            report = data_layer.store_sweep_laws(
+                root,
+                [fetch_for("r122RG00000001", wire_page, wire_sha256="w2", fetched_at="2026-12-08T00:00:00+00:00")],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["unchanged"], [])
+            new_entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            self.assertEqual(new_entry["wire_sha256"], "w2")
+            self.assertEqual(new_entry["source_sha256"], old_entry["source_sha256"])
+            self.assertEqual(new_entry["text_sha256"], old_entry["text_sha256"])
+            self.assertEqual(new_entry["fetched_at"], "2026-12-08T00:00:00+00:00")
+            self.assertEqual((law_dir / "source.html").read_bytes(), before_source)
+            self.assertEqual((law_dir / "law.json").read_bytes(), before_law)
+            self.assertEqual(data_layer.validate_data(root), [])
+            # And the recorded wire makes the next identical sweep clean.
+            report = data_layer.store_sweep_laws(
+                root,
+                [fetch_for("r122RG00000001", wire_page, wire_sha256="w2", fetched_at="2026-12-15T00:00:00+00:00")],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["unchanged"], ["r122RG00000001"])
+            # Apparatus case (F1): a wire change inside the taikei span
+            # of the unstored 書誌情報 block is still wire-only for the
+            # layer/text identity, but the full-page parse picks it up
+            # as the fetch-recorded classification, so law.json changes
+            # while source.html stays byte-identical.
+            apparatus_page = wire_page.replace(
+                '<span class="taikei-item">第1編 総規</span>',
+                '<span class="taikei-item">第2編 消防</span>',
+            )
+            self.assertNotEqual(apparatus_page, wire_page)
+            before_classification = json.loads((law_dir / "law.json").read_text(encoding="utf-8"))["classification"]
+            self.assertEqual(before_classification, "第1編 総規")
+            report = data_layer.store_sweep_laws(
+                root,
+                [fetch_for("r122RG00000001", apparatus_page, wire_sha256="w3", fetched_at="2026-12-22T00:00:00+00:00")],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["unchanged"], [])
+            self.assertEqual(report["failed"], [])
+            apparatus_entry = data_layer.load_manifest(root)["laws"]["r122RG00000001"]
+            self.assertEqual(apparatus_entry["wire_sha256"], "w3")
+            self.assertEqual(apparatus_entry["source_sha256"], old_entry["source_sha256"])
+            self.assertEqual(apparatus_entry["text_sha256"], old_entry["text_sha256"])
+            self.assertEqual((law_dir / "source.html").read_bytes(), before_source)
+            self.assertNotEqual((law_dir / "law.json").read_bytes(), before_law)
+            self.assertEqual(
+                json.loads((law_dir / "law.json").read_text(encoding="utf-8"))["classification"],
+                "第2編 消防",
+            )
+            self.assertEqual(data_layer.validate_data(root), [])
+            # And the recorded apparatus wire makes the next identical
+            # sweep clean too.
+            report = data_layer.store_sweep_laws(
+                root,
+                [fetch_for("r122RG00000001", apparatus_page, wire_sha256="w3", fetched_at="2026-12-29T00:00:00+00:00")],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["stored"], [])
+            self.assertEqual(report["unchanged"], ["r122RG00000001"])
+
+    def test_extraction_failure_keeps_previous_version_and_batch_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            good = make_page("A", "a。")
+            data_layer.store_sweep_laws(root, [fetch_for("r122RG00000001", good, wire_sha256="w1")], parser_commit="p1")
+            old_entry = dict(data_layer.load_manifest(root)["laws"]["r122RG00000001"])
+            bad = "<html><body><p>本文なし</p></body></html>"
+            report = data_layer.store_sweep_laws(
+                root,
+                [
+                    fetch_for("r122RG00000001", bad, wire_sha256="wbad"),
+                    fetch_for("r122RG00000002", make_page("B", "b。"), wire_sha256="w2"),
+                ],
+                parser_commit="p1",
+            )
+            self.assertEqual(report["failed"], [{"id": "r122RG00000001", "reason": "primary_missing"}])
+            self.assertEqual(report["stored"], ["r122RG00000002"])
+            self.assertEqual(data_layer.load_manifest(root)["laws"]["r122RG00000001"], old_entry)
+            self.assertEqual(data_layer.validate_data(root), [])
+
+    def test_missing_stored_files_are_healed_not_reported_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            page = make_page("A", "a。")
+            fetch = fetch_for("r122RG00000001", page, wire_sha256="w1")
+            data_layer.store_sweep_laws(root, [fetch], parser_commit="p1")
+            (root / "laws" / "r122RG00000001" / "source.html").unlink()
+            report = data_layer.store_sweep_laws(root, [dict(fetch)], parser_commit="p1")
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["unchanged"], [])
+            self.assertEqual(data_layer.validate_data(root), [])
+            # Same healing when only law.json is gone (manifest entry
+            # and source.html intact).
+            (root / "laws" / "r122RG00000001" / "law.json").unlink()
+            self.assertTrue((root / "laws" / "r122RG00000001" / "source.html").exists())
+            self.assertIn("r122RG00000001", data_layer.load_manifest(root)["laws"])
+            report = data_layer.store_sweep_laws(root, [dict(fetch)], parser_commit="p1")
+            self.assertEqual(report["stored"], ["r122RG00000001"])
+            self.assertEqual(report["unchanged"], [])
+            self.assertEqual(report["failed"], [])
+            self.assertTrue((root / "laws" / "r122RG00000001" / "law.json").exists())
+            self.assertEqual(data_layer.validate_data(root), [])
+
+
 class DiffTest(unittest.TestCase):
     def entry(self, **kw: str) -> dict:
         base = {"source_sha256": "s", "wire_sha256": "w", "text_sha256": "t", "index_title": "旧題", "source_url": "https://example.invalid/1.html", "fetched_at": "2026-12-01T00:00:00+00:00"}
